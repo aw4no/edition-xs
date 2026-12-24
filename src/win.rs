@@ -22,8 +22,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowTextW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE,
-    SW_RESTORE,
+    FindWindowW, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE,
+    SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
 };
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
@@ -342,15 +342,33 @@ pub fn dolby_select(profile: &str) -> Result<String, String> {
         let uia: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UI Automation: {e}"))?;
         let win = dolby_window(&uia).ok_or("Dolby Access is not open. Open it once and leave it minimised.")?;
-        let target = match find_named(&uia, &win, profile) {
+        // A minimised Store app stops updating its UI, so show it for a moment without focus.
+        let hwnd = win.CurrentNativeWindowHandle().unwrap_or_default();
+        let was_min = !hwnd.0.is_null() && IsIconic(hwnd).as_bool();
+        if was_min {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+        let r = dolby_pick(&uia, &win, profile);
+        if was_min {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        r
+    }
+}
+
+unsafe fn dolby_pick(uia: &IUIAutomation, win: &IUIAutomationElement, profile: &str) -> Result<String, String> {
+    {
+        let target = match find_named(uia, win, profile) {
             Some(t) => t,
             None => {
                 // The profile list lives on the SETTINGS page.
-                if let Some(s) = find_named(&uia, &win, "SETTINGS").or_else(|| find_named(&uia, &win, "Settings")) {
+                if let Some(s) = find_named(uia, win, "SETTINGS").or_else(|| find_named(uia, win, "Settings")) {
                     press(&s);
                     std::thread::sleep(std::time::Duration::from_millis(800));
                 }
-                find_named(&uia, &win, profile).ok_or(format!("'{profile}' not found in Dolby Access"))?
+                find_named(uia, win, profile).ok_or(format!("'{profile}' not found in Dolby Access"))?
             }
         };
         if press(&target) {
