@@ -106,7 +106,7 @@ impl App {
         });
         egui::Grid::new("st").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("Windows volume");
-            ui.label(format!("{:.1} dB", s.volume_db));
+            ui.label(format!("{:.1} dB  ({})", s.volume_db, s.volume_device));
             ui.end_row();
             ui.label("Loudness EQ");
             ui.horizontal(|ui| {
@@ -183,14 +183,14 @@ impl App {
         ui.label(
             RichText::new(
                 "Before you start: wear the Edition XS as you normally do, quiet room, turn Windows \
-                 Spatial sound (Dolby Atmos) OFF, Windows volume at a normal listening level. \
+                 Spatial sound (Dolby Atmos) OFF, Windows volume at your normal level. The test plays on the Edition XS DAC even if it isn't the default device. \
                  Your EQ, crossfeed and loudness are paused automatically while the test plays.",
             )
             .weak(),
         );
         if self.player.is_none() {
             if ui.button(RichText::new("▶ Start the test sound").size(16.0)).clicked() {
-                match Player::start() {
+                match Player::start(&self.cfg.apo_device) {
                     Ok(p) => {
                         self.player = Some(p);
                         self.mode = Mode::Alternate;

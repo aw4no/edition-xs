@@ -238,7 +238,7 @@ impl Engine {
             .unwrap_or(core::Profile { name: "Bypass".into(), file: String::new(), crossfeed: false });
 
         let testing = paths::testing_active();
-        let (vol, muted) = win::volume_db().unwrap_or((0.0, false));
+        let (vol, muted, vol_dev) = win::volume_db(&self.cfg.apo_device).unwrap_or((0.0, false, String::new()));
         let loud = if testing || muted { (0.0, 0.0) } else { core::loudness_gains(&self.cfg.loudness, vol) };
         let personal_path = self.xs_dir().join("personal.txt");
         let personal = (self.cfg.personal_eq && !testing && personal_path.exists()).then_some(personal_path.as_path());
@@ -295,6 +295,7 @@ impl Engine {
             dolby: self.dolby_applied.clone().unwrap_or_default(),
             dolby_status: self.dolby_status.clone(),
             volume_db: vol,
+            volume_device: vol_dev,
             loudness_bass: loud.0,
             loudness_treble: loud.1,
             personal_active: personal.is_some(),
@@ -433,7 +434,7 @@ impl Engine {
             "fix-permissions" => win::fix_permissions(&self.apo),
             "connect-apo" => self.connect_apo(),
             "loudness-ref" => {
-                if let Some((v, _)) = win::volume_db() {
+                if let Some((v, _, _)) = win::volume_db(&self.cfg.apo_device) {
                     self.cfg.loudness.reference_db = (v * 2.0).round() / 2.0;
                     paths::save_config(&self.cfg);
                     self.cfg_mtime = paths::mtime(&paths::config_path());

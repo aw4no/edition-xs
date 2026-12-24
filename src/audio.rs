@@ -144,9 +144,21 @@ fn build<T: SizedSample + FromSample<f32>>(
 }
 
 impl Player {
-    pub fn start() -> Result<Player, String> {
+    /// Plays on the output whose name contains `device` (the Edition XS DAC), else the default.
+    pub fn start(device: &str) -> Result<Player, String> {
         let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("no playback device")?;
+        let want = device.trim().to_lowercase();
+        let named = if want.is_empty() {
+            None
+        } else {
+            host.output_devices()
+                .ok()
+                .and_then(|mut it| it.find(|d| d.name().map(|n| n.to_lowercase().contains(&want)).unwrap_or(false)))
+        };
+        let dev = match named {
+            Some(d) => d,
+            None => host.default_output_device().ok_or("no playback device")?,
+        };
         let name = dev.name().unwrap_or_else(|_| "default device".into());
         let sup = dev.default_output_config().map_err(|e| e.to_string())?;
         let fmt = sup.sample_format();

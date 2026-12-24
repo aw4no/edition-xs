@@ -1,6 +1,6 @@
 [package]
 name = "edition-xs"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "Auto EQ switching, loudness compensation, Dolby profile automation and a personal hearing EQ for the HiFiMAN Edition XS on Equalizer APO"
 license = "MIT"
@@ -32,6 +32,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Ole",
 ] }
 

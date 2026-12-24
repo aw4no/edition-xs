@@ -128,15 +128,43 @@ pub fn snapshot() -> Snapshot {
     s
 }
 
-/// Windows master volume of the default playback device in dB (0 = 100 %), and mute.
-pub fn volume_db() -> Option<(f32, bool)> {
+/// Windows volume in dB (0 = 100 %) and mute of the playback device whose name contains
+/// `device` (the Edition XS DAC), falling back to the default device. Also returns its name.
+pub fn volume_db(device: &str) -> Option<(f32, bool, String)> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{IMMDevice, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::STGM_READ;
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let name_of = |d: &IMMDevice| -> String {
+            d.OpenPropertyStore(STGM_READ)
+                .and_then(|ps| ps.GetValue(&PKEY_Device_FriendlyName))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let mut pick: Option<IMMDevice> = None;
+        let want = device.trim().to_lowercase();
+        if !want.is_empty() {
+            if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                for i in 0..col.GetCount().unwrap_or(0) {
+                    if let Ok(d) = col.Item(i) {
+                        if name_of(&d).to_lowercase().contains(&want) {
+                            pick = Some(d);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let dev = match pick {
+            Some(d) => d,
+            None => en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?,
+        };
+        let name = name_of(&dev);
         let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
         let db = vol.GetMasterVolumeLevel().ok()?;
         let mute = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        Some((db, mute))
+        Some((db, mute, name))
     }
 }
 

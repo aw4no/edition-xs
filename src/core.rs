@@ -443,6 +443,7 @@ pub struct Status {
     pub dolby: String,
     pub dolby_status: String,
     pub volume_db: f32,
+    pub volume_device: String,
     pub loudness_bass: f32,
     pub loudness_treble: f32,
     pub personal_active: bool,
