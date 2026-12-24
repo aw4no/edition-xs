@@ -22,8 +22,12 @@ mod win;
 fn main() {
     #[cfg(windows)]
     {
+        std::panic::set_hook(Box::new(|info| {
+            paths::log(&format!("CRASH: {info}"));
+        }));
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--ui") {
+            paths::log("window starting");
             if let Err(e) = ui::run() {
                 paths::log(&format!("window error: {e}"));
             }
