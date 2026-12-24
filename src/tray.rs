@@ -433,6 +433,9 @@ impl Engine {
             }
             "fix-permissions" => win::fix_permissions(&self.apo),
             "connect-apo" => self.connect_apo(),
+            "dolby-dump" => {
+                std::thread::spawn(win::dolby_dump);
+            }
             "loudness-ref" => {
                 if let Some((v, _, _)) = win::volume_db(&self.cfg.apo_device) {
                     self.cfg.loudness.reference_db = (v * 2.0).round() / 2.0;

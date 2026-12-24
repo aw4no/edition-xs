@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, TerminateProc
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, TreeScope_Children,
-    TreeScope_Descendants, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId,
+    TreeScope_Descendants, UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -264,14 +264,66 @@ unsafe fn find_named(uia: &IUIAutomation, root: &IUIAutomationElement, name: &st
     let cond = uia.CreateTrueCondition().ok()?;
     let all = root.FindAll(TreeScope_Descendants, &cond).ok()?;
     let n = all.Length().ok()?;
+    let want = name.to_lowercase();
+    let mut loose = None;
     for i in 0..n {
         if let Ok(e) = all.GetElement(i) {
-            if name_of(&e).trim().eq_ignore_ascii_case(name) {
+            let nm = name_of(&e).trim().to_lowercase();
+            if nm == want {
+                return Some(e);
+            }
+            // List items sometimes carry longer names ("Movie profile", "Dolby.Movie" ...).
+            if loose.is_none()
+                && e.CurrentControlType().ok() == Some(UIA_ListItemControlTypeId)
+                && nm.split(|c: char| !c.is_alphanumeric()).any(|w| w == want)
+            {
+                loose = Some(e);
+            }
+        }
+    }
+    loose
+}
+
+unsafe fn dolby_window(uia: &IUIAutomation) -> Option<IUIAutomationElement> {
+    let root = uia.GetRootElement().ok()?;
+    let cond = uia.CreateTrueCondition().ok()?;
+    let kids = root.FindAll(TreeScope_Children, &cond).ok()?;
+    for i in 0..kids.Length().unwrap_or(0) {
+        if let Ok(e) = kids.GetElement(i) {
+            if name_of(&e).to_lowercase().contains("dolby access") {
                 return Some(e);
             }
         }
     }
     None
+}
+
+/// Writes the Dolby Access UI tree to the log (for fixing the automation).
+pub fn dolby_dump() {
+    com_init_mta();
+    unsafe {
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return };
+        let Some(win) = dolby_window(&uia) else {
+            crate::paths::log("dolby-dump: Dolby Access window not found");
+            return;
+        };
+        let Ok(cond) = uia.CreateTrueCondition() else { return };
+        let Ok(all) = win.FindAll(TreeScope_Descendants, &cond) else { return };
+        let n = all.Length().unwrap_or(0);
+        crate::paths::log(&format!("dolby-dump: {n} elements"));
+        for i in 0..n.min(400) {
+            if let Ok(e) = all.GetElement(i) {
+                let ct = e.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                let id = e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                let cls = e.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                let r = e.CurrentBoundingRectangle().unwrap_or_default();
+                crate::paths::log(&format!(
+                    "  {i} type={ct} name={:?} id={id:?} class={cls:?} rect=({},{},{},{})",
+                    name_of(&e), r.left, r.top, r.right, r.bottom
+                ));
+            }
+        }
+    }
 }
 
 /// Selects a profile ("Game", "Movie", "Music", "Voice", "Custom 1"...) in the Dolby Access app.
@@ -281,19 +333,7 @@ pub fn dolby_select(profile: &str) -> Result<String, String> {
     unsafe {
         let uia: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UI Automation: {e}"))?;
-        let root = uia.GetRootElement().map_err(|e| e.to_string())?;
-        let cond = uia.CreateTrueCondition().map_err(|e| e.to_string())?;
-        let kids = root.FindAll(TreeScope_Children, &cond).map_err(|e| e.to_string())?;
-        let mut win = None;
-        for i in 0..kids.Length().unwrap_or(0) {
-            if let Ok(e) = kids.GetElement(i) {
-                if name_of(&e).to_lowercase().contains("dolby access") {
-                    win = Some(e);
-                    break;
-                }
-            }
-        }
-        let win = win.ok_or("Dolby Access is not open. Open it once and leave it minimised.")?;
+        let win = dolby_window(&uia).ok_or("Dolby Access is not open. Open it once and leave it minimised.")?;
         let target = match find_named(&uia, &win, profile) {
             Some(t) => t,
             None => {

@@ -1,6 +1,6 @@
 [package]
 name = "edition-xs"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Auto EQ switching, loudness compensation, Dolby profile automation and a personal hearing EQ for the HiFiMAN Edition XS on Equalizer APO"
 license = "MIT"
