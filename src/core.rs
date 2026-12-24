@@ -11,10 +11,24 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("Edition XS - Club Punch v3.txt", include_str!("../presets/Edition XS - Club Punch v3.txt")),
     ("Edition XS - Basshead v2.txt", include_str!("../presets/Edition XS - Basshead v2.txt")),
     ("Edition XS - Valorant.txt", include_str!("../presets/Edition XS - Valorant.txt")),
+    // Tuned for the CustomCans SG41 supergrille mod (the defaults).
     (
         "Edition XS - Impressive v2 CustomCans.txt",
         include_str!("../presets/Edition XS - Impressive v2 CustomCans.txt"),
     ),
+    (
+        "Edition XS - Harman exact CustomCans.txt",
+        include_str!("../presets/Edition XS - Harman exact CustomCans.txt"),
+    ),
+    (
+        "Edition XS - Club Punch v3 CustomCans.txt",
+        include_str!("../presets/Edition XS - Club Punch v3 CustomCans.txt"),
+    ),
+    (
+        "Edition XS - Basshead v2 CustomCans.txt",
+        include_str!("../presets/Edition XS - Basshead v2 CustomCans.txt"),
+    ),
+    ("Edition XS - Valorant CustomCans.txt", include_str!("../presets/Edition XS - Valorant CustomCans.txt")),
 ];
 
 // ------------------------------------------------------------------ config
@@ -120,12 +134,11 @@ impl Default for Config {
             apo_device: "DX1".into(),
             loudness: Loudness::default(),
             profiles: vec![
-                p("Impressive", "Edition XS - Impressive v2.txt", true),
-                p("Harman", "Edition XS - Harman exact.txt", true),
-                p("Club Punch", "Edition XS - Club Punch v3.txt", false),
-                p("Basshead", "Edition XS - Basshead v2.txt", false),
-                p("Valorant", "Edition XS - Valorant.txt", false),
-                p("CustomCans", "Edition XS - Impressive v2 CustomCans.txt", true),
+                p("Impressive", "Edition XS - Impressive v2 CustomCans.txt", true),
+                p("Harman", "Edition XS - Harman exact CustomCans.txt", true),
+                p("Club Punch", "Edition XS - Club Punch v3 CustomCans.txt", false),
+                p("Basshead", "Edition XS - Basshead v2 CustomCans.txt", false),
+                p("Valorant", "Edition XS - Valorant CustomCans.txt", false),
                 p("Bypass", "", false),
             ],
             rules: vec![
@@ -185,6 +198,32 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Before v0.2 only one profile was tuned for the CustomCans grilles. If that one was the
+    /// default, the headphone has the grilles, so move every profile to its CustomCans version
+    /// and fold the separate "CustomCans" profile into "Impressive". True if anything changed.
+    pub fn migrate_customcans(&mut self) -> bool {
+        const OLD: &str = "CustomCans";
+        if !self.default_profile.eq_ignore_ascii_case(OLD) || self.profile("Impressive").is_none() {
+            return false;
+        }
+        for p in &mut self.profiles {
+            if let Some(stem) = p.file.strip_suffix(".txt") {
+                let f = format!("{stem} CustomCans.txt");
+                if PRESETS.iter().any(|(n, _)| *n == f) {
+                    p.file = f;
+                }
+            }
+        }
+        self.profiles.retain(|p| !p.name.eq_ignore_ascii_case(OLD));
+        self.default_profile = "Impressive".into();
+        for r in &mut self.rules {
+            if r.profile.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(OLD)) {
+                r.profile = Some("Impressive".into());
+            }
+        }
+        true
+    }
+
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name))
     }
@@ -525,6 +564,30 @@ mod tests {
         let n2 = connect_config_txt(t2, "DX1", "X").unwrap();
         assert_eq!(n2, "Device: Edition XS DX1 II {b}\r\nInclude: X\r\nDevice: Other {c}\r\nInclude: b.txt\r\n");
         assert!(connect_config_txt("Include: a.txt", "DX1", "X").is_none());
+    }
+
+    #[test]
+    fn default_profiles_use_shipped_presets() {
+        for p in Config::default().profiles {
+            assert!(p.file.is_empty() || PRESETS.iter().any(|(n, _)| *n == p.file), "{}", p.file);
+        }
+    }
+
+    #[test]
+    fn migrates_to_customcans_once() {
+        let mut c = Config::default();
+        for p in &mut c.profiles {
+            p.file = p.file.replace(" CustomCans", "");
+        }
+        assert!(!c.clone().migrate_customcans());
+        c.profiles.push(p("CustomCans", "Edition XS - Impressive v2 CustomCans.txt", true));
+        c.default_profile = "CustomCans".into();
+        c.loudness.enabled = false;
+        assert!(c.migrate_customcans());
+        assert_eq!(c.profiles, Config::default().profiles);
+        assert_eq!(c.default_profile, "Impressive");
+        assert!(!c.loudness.enabled);
+        assert!(!c.migrate_customcans());
     }
 
     #[test]

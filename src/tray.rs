@@ -114,6 +114,7 @@ struct Engine {
     cfg_mtime: Option<SystemTime>,
     apo: PathBuf,
     manual: Option<(String, String)>, // (profile, auto target profile when it was picked)
+    last_title: String,
     last_written: String,
     dolby_tx: Sender<String>,
     dolby_rx: Receiver<Result<String, String>>,
@@ -132,7 +133,11 @@ struct Engine {
 
 impl Engine {
     fn new() -> Engine {
-        let cfg = paths::load_config();
+        let mut cfg = paths::load_config();
+        if cfg.migrate_customcans() {
+            paths::save_config(&cfg);
+            paths::log("all profiles now use the CustomCans tuning");
+        }
         let apo = win::apo_config_dir(&cfg);
         let (dolby_tx, worker_rx) = channel::<String>();
         let (worker_tx, dolby_rx) = channel();
@@ -148,6 +153,7 @@ impl Engine {
             cfg,
             apo,
             manual: None,
+            last_title: String::new(),
             last_written: String::new(),
             dolby_tx,
             dolby_rx,
@@ -217,8 +223,20 @@ impl Engine {
         }
     }
 
+    /// What is running. While this app's own window, its menu or the taskbar is in front, the
+    /// previous app still counts, so picking a profile does not itself change the automatic choice.
+    fn snap(&mut self) -> core::Snapshot {
+        let mut s = win::snapshot();
+        if s.fg_title.is_empty() || s.fg_title == "edition xs" {
+            s.fg_title = self.last_title.clone();
+        } else {
+            self.last_title = s.fg_title.clone();
+        }
+        s
+    }
+
     fn tick(&mut self) {
-        let snap = win::snapshot();
+        let snap = self.snap();
         let auto = core::decide(&self.cfg, &snap);
         // A manual pick holds until the automatic choice itself changes.
         if let Some((_, at)) = &self.manual {
@@ -412,7 +430,10 @@ impl Engine {
         match profile {
             None => self.manual = None,
             Some(p) => {
-                let auto = core::decide(&self.cfg, &win::snapshot());
+                let auto = {
+                    let snap = self.snap();
+                    core::decide(&self.cfg, &snap)
+                };
                 self.manual = Some((p, auto.profile));
             }
         }

@@ -1,0 +1,16 @@
+# HiFiMAN Edition XS - Basshead v2 CustomCans
+# Maximum sub-bass rumble and slam for Vinahouse/EDM drops, smooth treble.
+# For the Edition XS with the CustomCans SG41 supergrille mod and stock pads.
+# Built from the average of 3 published stock measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ) plus the mod-minus-stock difference traced from the Passion for Sound (pfs.squig.link) graph.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -11.5 dB
+Filter 1: ON LSC Fc 62 Hz Gain 11.2 dB Q 0.62
+Filter 2: ON PK Fc 226 Hz Gain -1.6 dB Q 0.51
+Filter 3: ON PK Fc 943 Hz Gain -3.9 dB Q 2.10
+Filter 4: ON PK Fc 1870 Hz Gain 9.0 dB Q 1.24
+Filter 5: ON PK Fc 2952 Hz Gain -5.2 dB Q 4.00
+Filter 6: ON PK Fc 4942 Hz Gain -2.0 dB Q 4.00
+Filter 7: ON PK Fc 5850 Hz Gain 4.1 dB Q 4.00
+Filter 8: ON PK Fc 7592 Hz Gain -1.8 dB Q 4.00
+Filter 9: ON PK Fc 12712 Hz Gain -2.7 dB Q 1.79
+Filter 10: ON HSC Fc 6166 Hz Gain -4.1 dB Q 1.00

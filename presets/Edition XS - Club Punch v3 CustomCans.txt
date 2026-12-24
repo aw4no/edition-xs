@@ -1,0 +1,16 @@
+# HiFiMAN Edition XS - Club Punch v3 CustomCans
+# Chest-thump kick at 60 Hz like a club system, smooth treble for loud listening.
+# For the Edition XS with the CustomCans SG41 supergrille mod and stock pads.
+# Built from the average of 3 published stock measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ) plus the mod-minus-stock difference traced from the Passion for Sound (pfs.squig.link) graph.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -9.5 dB
+Filter 1: ON LSC Fc 100 Hz Gain 7.7 dB Q 0.73
+Filter 2: ON PK Fc 225 Hz Gain -1.6 dB Q 0.53
+Filter 3: ON PK Fc 947 Hz Gain -3.9 dB Q 2.22
+Filter 4: ON PK Fc 1875 Hz Gain 8.9 dB Q 1.25
+Filter 5: ON PK Fc 2952 Hz Gain -5.1 dB Q 4.00
+Filter 6: ON PK Fc 4939 Hz Gain -2.0 dB Q 4.00
+Filter 7: ON PK Fc 5851 Hz Gain 4.1 dB Q 4.00
+Filter 8: ON PK Fc 7572 Hz Gain -1.7 dB Q 4.00
+Filter 9: ON PK Fc 12905 Hz Gain -2.8 dB Q 1.60
+Filter 10: ON HSC Fc 6190 Hz Gain -4.1 dB Q 1.00

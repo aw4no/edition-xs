@@ -1,15 +1,16 @@
 # HiFiMAN Edition XS - Impressive v2 CustomCans
-# Impressive v2 retuned for the CustomCans SG41 supergrille mod (stock pads): fills the deeper 1.2-2.5 kHz dip, tames the extra 8 kHz and 10-12 kHz energy.
-# Built from the average of 3 published measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ) plus the CustomCans-mod difference read from the PFS squig.link graph, Harman target + personal adjustments.
+# Deep sub-bass, full clear mids, smooth non-sharp treble.
+# For the Edition XS with the CustomCans SG41 supergrille mod and stock pads.
+# Built from the average of 3 published stock measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ) plus the mod-minus-stock difference traced from the Passion for Sound (pfs.squig.link) graph.
 # Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
-Preamp: -10.0 dB
-Filter 1: ON LSC Fc 54 Hz Gain 9.8 dB Q 0.54
-Filter 2: ON PK Fc 264 Hz Gain -1.3 dB Q 0.43
-Filter 3: ON PK Fc 920 Hz Gain -4.4 dB Q 3.11
-Filter 4: ON PK Fc 1703 Hz Gain 8.0 dB Q 1.12
-Filter 5: ON PK Fc 2962 Hz Gain -4.3 dB Q 3.62
-Filter 6: ON PK Fc 4971 Hz Gain -2.6 dB Q 4.00
-Filter 7: ON PK Fc 5800 Hz Gain 6.1 dB Q 4.00
-Filter 8: ON PK Fc 6472 Hz Gain -2.6 dB Q 4.00
-Filter 9: ON PK Fc 8056 Hz Gain -2.5 dB Q 4.00
-Filter 10: ON HSC Fc 8520 Hz Gain -5.3 dB Q 0.97
+Preamp: -9.5 dB
+Filter 1: ON LSC Fc 61 Hz Gain 8.3 dB Q 0.58
+Filter 2: ON PK Fc 202 Hz Gain -0.9 dB Q 0.89
+Filter 3: ON PK Fc 937 Hz Gain -3.8 dB Q 2.13
+Filter 4: ON PK Fc 1881 Hz Gain 9.6 dB Q 1.32
+Filter 5: ON PK Fc 2981 Hz Gain -4.3 dB Q 3.86
+Filter 6: ON PK Fc 3874 Hz Gain 2.6 dB Q 4.00
+Filter 7: ON PK Fc 5877 Hz Gain 5.2 dB Q 4.00
+Filter 8: ON PK Fc 12740 Hz Gain -1.5 dB Q 3.22
+Filter 9: ON PK Fc 10603 Hz Gain -2.8 dB Q 0.30
+Filter 10: ON HSC Fc 5625 Hz Gain -2.6 dB Q 0.76

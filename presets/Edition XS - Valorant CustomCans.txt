@@ -1,0 +1,16 @@
+# HiFiMAN Edition XS - Valorant CustomCans
+# Competitive: less sub-bass rumble, clean lower mids, footstep/reload detail around 2-5 kHz. Use with in-game HRTF on, HeSuVi and crossfeed off.
+# For the Edition XS with the CustomCans SG41 supergrille mod and stock pads.
+# Built from the average of 3 published stock measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ) plus the mod-minus-stock difference traced from the Passion for Sound (pfs.squig.link) graph.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -11.0 dB
+Filter 1: ON LSC Fc 112 Hz Gain 0.9 dB Q 1.00
+Filter 2: ON PK Fc 264 Hz Gain -1.9 dB Q 0.68
+Filter 3: ON PK Fc 940 Hz Gain -3.9 dB Q 2.23
+Filter 4: ON PK Fc 1896 Hz Gain 10.4 dB Q 1.25
+Filter 5: ON PK Fc 2975 Hz Gain -3.9 dB Q 4.00
+Filter 6: ON PK Fc 3882 Hz Gain 3.0 dB Q 4.00
+Filter 7: ON PK Fc 5880 Hz Gain 5.2 dB Q 4.00
+Filter 8: ON PK Fc 7681 Hz Gain -1.4 dB Q 4.00
+Filter 9: ON PK Fc 12757 Hz Gain -2.7 dB Q 1.64
+Filter 10: ON HSC Fc 5625 Hz Gain -2.4 dB Q 0.69

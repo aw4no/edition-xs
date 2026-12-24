@@ -2,7 +2,7 @@
 
 A small tray app (one ~3 MB exe, written in Rust) for the HiFiMAN Edition XS that drives Equalizer APO:
 
-1. **Auto EQ switching.** Picks a profile from the app in front or the game running. Valorant → Valorant tuning; everything else → Impressive v2; music titles → Club Punch or Harman. Rules live in `config.toml`.
+1. **Auto EQ switching.** Picks a profile from the app in front or the game running. Valorant → Valorant tuning; everything else → Impressive v2; music titles → Club Punch or Harman. Rules live in `config.toml`. The default profiles are tuned for the CustomCans SG41 supergrille mod with stock pads; the stock-headphone versions ship too (same file names without "CustomCans") if you want to point a profile at them.
 2. **Loudness EQ.** Adds a little bass and treble as you turn Windows volume down, so quiet listening doesn't sound thin.
 3. **Personal hearing EQ.** A treble-matching test (1 kHz reference against 2–16 kHz bands) finds the peaks and dips that come from your own ears and fit, then writes a small EQ that runs on top of every profile.
 4. **Dolby Access automation.** Switches Dolby Access to *Game* for Atmos games and *Movie* for video players and streaming sites.
