@@ -249,10 +249,6 @@ pub fn dolby_select(profile: &str) -> Result<String, String> {
     }
 }
 
-/// Open a file or folder with its default app.
-pub fn open(p: &Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
-}
 
 /// Open a text file in Notepad.
 pub fn edit(p: &Path) {
