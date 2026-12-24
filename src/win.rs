@@ -260,28 +260,36 @@ unsafe fn press(e: &IUIAutomationElement) -> bool {
     false
 }
 
+/// Finds a clickable element for `name`. Dolby Access names its profile rows
+/// "Movie profile: " (AutomationId SoundProfileNavigation_movie) with a plain "Movie" text inside,
+/// so list items win over text with the same name.
 unsafe fn find_named(uia: &IUIAutomation, root: &IUIAutomationElement, name: &str) -> Option<IUIAutomationElement> {
     let cond = uia.CreateTrueCondition().ok()?;
     let all = root.FindAll(TreeScope_Descendants, &cond).ok()?;
     let n = all.Length().ok()?;
-    let want = name.to_lowercase();
-    let mut loose = None;
+    let want = name.trim().to_lowercase();
+    let key = want.replace(' ', "");
+    let (mut by_id, mut by_item, mut exact) = (None, None, None);
     for i in 0..n {
-        if let Ok(e) = all.GetElement(i) {
-            let nm = name_of(&e).trim().to_lowercase();
-            if nm == want {
-                return Some(e);
+        let Ok(e) = all.GetElement(i) else { continue };
+        let nm = name_of(&e).trim().to_lowercase();
+        let is_item = e.CurrentControlType().ok() == Some(UIA_ListItemControlTypeId);
+        if is_item {
+            let id = e.CurrentAutomationId().map(|b| b.to_string().to_lowercase()).unwrap_or_default();
+            if let Some(rest) = id.strip_prefix("soundprofilenavigation_") {
+                if rest == key || rest.starts_with(&format!("{key}_")) {
+                    by_id.get_or_insert(e.clone());
+                }
             }
-            // List items sometimes carry longer names ("Movie profile", "Dolby.Movie" ...).
-            if loose.is_none()
-                && e.CurrentControlType().ok() == Some(UIA_ListItemControlTypeId)
-                && nm.split(|c: char| !c.is_alphanumeric()).any(|w| w == want)
-            {
-                loose = Some(e);
+            if nm == want || nm.starts_with(&format!("{want} profile")) {
+                by_item.get_or_insert(e.clone());
             }
         }
+        if nm == want {
+            exact.get_or_insert(e);
+        }
     }
-    loose
+    by_id.or(by_item).or(exact)
 }
 
 unsafe fn dolby_window(uia: &IUIAutomation) -> Option<IUIAutomationElement> {
