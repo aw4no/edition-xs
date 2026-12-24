@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, TreeScope_Children,
@@ -62,6 +62,35 @@ pub fn single_instance(name: &str) -> bool {
 fn wide_to_string(w: &[u16]) -> String {
     let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     String::from_utf16_lossy(&w[..n])
+}
+
+/// Ends copies of the app still running from an old, replaced exe (left behind by an update).
+/// Returns how many were stopped.
+pub fn kill_stale_copies() -> usize {
+    let me = std::process::id();
+    let mut n = 0;
+    unsafe {
+        let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(h, &mut e).is_ok() {
+            loop {
+                let name = wide_to_string(&e.szExeFile).to_lowercase();
+                if e.th32ProcessID != me && name.contains("edition-xs") && name.contains("__relocated__") {
+                    if let Ok(p) = OpenProcess(PROCESS_TERMINATE, BOOL::from(false), e.th32ProcessID) {
+                        if TerminateProcess(p, 0).is_ok() {
+                            n += 1;
+                        }
+                        let _ = CloseHandle(p);
+                    }
+                }
+                if Process32NextW(h, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(h);
+    }
+    n
 }
 
 /// Running exe names and the title of the window in front, lowercase.

@@ -475,6 +475,12 @@ pub fn run() {
     }
     win::com_init_sta();
     paths::log(&format!("Edition XS v{} started", update::current()));
+    let stale = win::kill_stale_copies();
+    if stale > 0 {
+        paths::log(&format!("closed {stale} copy(ies) left from the previous version"));
+        // It was most likely the window: open it again on the new version.
+        open_window();
+    }
     let mut eng = Engine::new();
     let (menu, items) = build_menu(&eng.cfg);
     let tray: TrayIcon = match TrayIconBuilder::new()
