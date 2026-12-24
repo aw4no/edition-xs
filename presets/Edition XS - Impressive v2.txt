@@ -1,0 +1,15 @@
+# HiFiMAN Edition XS - Impressive v2
+# Deep sub-bass, full clear mids, smooth non-sharp treble. Corrects the XS 1.3-2 kHz dip and 3 kHz / 6.4 kHz peaks.
+# Built from the average of 3 published measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ), Harman target + personal adjustments.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -8.5 dB
+Filter 1: ON LSC Fc 66 Hz Gain 8.3 dB Q 0.56
+Filter 2: ON PK Fc 146 Hz Gain -2.1 dB Q 0.32
+Filter 3: ON PK Fc 934 Hz Gain -1.5 dB Q 4.00
+Filter 4: ON PK Fc 1763 Hz Gain 4.7 dB Q 1.28
+Filter 5: ON PK Fc 2914 Hz Gain -4.4 dB Q 2.85
+Filter 6: ON PK Fc 4005 Hz Gain 1.5 dB Q 4.00
+Filter 7: ON PK Fc 5737 Hz Gain 3.5 dB Q 4.00
+Filter 8: ON PK Fc 6473 Hz Gain -1.9 dB Q 4.00
+Filter 9: ON PK Fc 14201 Hz Gain -2.1 dB Q 0.30
+Filter 10: ON HSC Fc 11319 Hz Gain -2.9 dB Q 1.00

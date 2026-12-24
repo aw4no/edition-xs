@@ -1,0 +1,260 @@
+//! Windows-only helpers: running apps, Windows volume, Dolby Access automation,
+//! autostart, single instance and the one-time permission fix.
+
+use crate::core::{Config, Snapshot};
+use std::path::{Path, PathBuf};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, TreeScope_Children,
+    TreeScope_Descendants, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, SW_HIDE};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
+use winreg::RegKey;
+
+pub fn com_init_sta() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+fn com_init_mta() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// Keeps a named mutex for the life of the process. False if another copy is running.
+pub fn single_instance(name: &str) -> bool {
+    unsafe {
+        let h = CreateMutexW(None, BOOL::from(true), &HSTRING::from(name));
+        match h {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    false
+                } else {
+                    // intentionally leaked: released when the process exits
+                    true
+                }
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+fn wide_to_string(w: &[u16]) -> String {
+    let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..n])
+}
+
+/// Running exe names and the title of the window in front, lowercase.
+pub fn snapshot() -> Snapshot {
+    let mut s = Snapshot::default();
+    unsafe {
+        if let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(h, &mut e).is_ok() {
+                loop {
+                    s.processes.push(wide_to_string(&e.szExeFile).to_lowercase());
+                    if Process32NextW(h, &mut e).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(h);
+        }
+        let hwnd: HWND = GetForegroundWindow();
+        if !hwnd.0.is_null() {
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                s.fg_title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+            }
+        }
+    }
+    s
+}
+
+/// Windows master volume of the default playback device in dB (0 = 100 %), and mute.
+pub fn volume_db() -> Option<(f32, bool)> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let db = vol.GetMasterVolumeLevel().ok()?;
+        let mute = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        Some((db, mute))
+    }
+}
+
+// ------------------------------------------------------------------ Equalizer APO paths
+
+pub fn apo_config_dir(cfg: &Config) -> PathBuf {
+    if !cfg.apo_config_dir.trim().is_empty() {
+        return PathBuf::from(cfg.apo_config_dir.trim());
+    }
+    let from_reg = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\EqualizerAPO", KEY_READ)
+        .and_then(|k| k.get_value::<String, _>("ConfigPath"))
+        .ok();
+    PathBuf::from(from_reg.unwrap_or_else(|| r"C:\Program Files\EqualizerAPO\config".into()))
+}
+
+/// One-time fix: lets this user write <config>\XS and config.txt. Shows a UAC prompt.
+pub fn fix_permissions(apo_dir: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.is_empty() {
+        return;
+    }
+    let xs = apo_dir.join("XS");
+    let cfg = apo_dir.join("config.txt");
+    let params = format!(
+        "/c mkdir \"{xs}\" 2>nul & icacls \"{xs}\" /grant \"{user}\":(OI)(CI)M & icacls \"{cfg}\" /grant \"{user}\":M",
+        xs = xs.display(),
+        cfg = cfg.display(),
+        user = user
+    );
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("runas"),
+            w!("cmd.exe"),
+            &HSTRING::from(params),
+            PCWSTR::null(),
+            SW_HIDE,
+        );
+    }
+}
+
+// ------------------------------------------------------------------ autostart
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "EditionXS";
+
+pub fn autostart_enabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_READ)
+        .and_then(|k| k.get_value::<String, _>(RUN_NAME))
+        .is_ok()
+}
+
+pub fn set_autostart(on: bool) -> bool {
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_WRITE) {
+        Ok(k) => k,
+        Err(_) => return false,
+    };
+    if on {
+        match std::env::current_exe() {
+            Ok(exe) => key.set_value(RUN_NAME, &format!("\"{}\"", exe.display())).is_ok(),
+            Err(_) => false,
+        }
+    } else {
+        let _ = key.delete_value(RUN_NAME);
+        true
+    }
+}
+
+// ------------------------------------------------------------------ Dolby Access (UI Automation)
+
+unsafe fn name_of(e: &IUIAutomationElement) -> String {
+    e.CurrentName().map(|b| b.to_string()).unwrap_or_default()
+}
+
+unsafe fn press(e: &IUIAutomationElement) -> bool {
+    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+        if p.Select().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+        if p.Invoke().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+        if p.DoDefaultAction().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn find_named(uia: &IUIAutomation, root: &IUIAutomationElement, name: &str) -> Option<IUIAutomationElement> {
+    let cond = uia.CreateTrueCondition().ok()?;
+    let all = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+    let n = all.Length().ok()?;
+    for i in 0..n {
+        if let Ok(e) = all.GetElement(i) {
+            if name_of(&e).trim().eq_ignore_ascii_case(name) {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
+/// Selects a profile ("Game", "Movie", "Music", "Voice", "Custom 1"...) in the Dolby Access app.
+/// Dolby Access must be open (it can be minimised).
+pub fn dolby_select(profile: &str) -> Result<String, String> {
+    com_init_mta();
+    unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UI Automation: {e}"))?;
+        let root = uia.GetRootElement().map_err(|e| e.to_string())?;
+        let cond = uia.CreateTrueCondition().map_err(|e| e.to_string())?;
+        let kids = root.FindAll(TreeScope_Children, &cond).map_err(|e| e.to_string())?;
+        let mut win = None;
+        for i in 0..kids.Length().unwrap_or(0) {
+            if let Ok(e) = kids.GetElement(i) {
+                if name_of(&e).to_lowercase().contains("dolby access") {
+                    win = Some(e);
+                    break;
+                }
+            }
+        }
+        let win = win.ok_or("Dolby Access is not open. Open it once and leave it minimised.")?;
+        let target = match find_named(&uia, &win, profile) {
+            Some(t) => t,
+            None => {
+                // The profile list lives on the SETTINGS page.
+                if let Some(s) = find_named(&uia, &win, "SETTINGS").or_else(|| find_named(&uia, &win, "Settings")) {
+                    press(&s);
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+                find_named(&uia, &win, profile).ok_or(format!("'{profile}' not found in Dolby Access"))?
+            }
+        };
+        if press(&target) {
+            Ok(format!("Dolby: {profile}"))
+        } else {
+            Err(format!("Could not click '{profile}' in Dolby Access"))
+        }
+    }
+}
+
+/// Open a file or folder with its default app.
+pub fn open(p: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+}
+
+/// Open a text file in Notepad.
+pub fn edit(p: &Path) {
+    let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
+}

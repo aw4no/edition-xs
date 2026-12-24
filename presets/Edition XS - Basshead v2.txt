@@ -1,0 +1,15 @@
+# HiFiMAN Edition XS - Basshead v2
+# Maximum sub-bass rumble and slam for Vinahouse/EDM drops, smooth treble.
+# Built from the average of 3 published measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ), Harman target + personal adjustments.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -11.5 dB
+Filter 1: ON LSC Fc 66 Hz Gain 11.3 dB Q 0.59
+Filter 2: ON PK Fc 170 Hz Gain -2.9 dB Q 0.31
+Filter 3: ON PK Fc 944 Hz Gain -1.5 dB Q 4.00
+Filter 4: ON PK Fc 1759 Hz Gain 4.5 dB Q 1.08
+Filter 5: ON PK Fc 2706 Hz Gain -2.9 dB Q 3.72
+Filter 6: ON PK Fc 3061 Hz Gain -2.9 dB Q 4.00
+Filter 7: ON PK Fc 5765 Hz Gain 2.8 dB Q 4.00
+Filter 8: ON PK Fc 6507 Hz Gain -2.6 dB Q 4.00
+Filter 9: ON PK Fc 15044 Hz Gain -2.9 dB Q 1.10
+Filter 10: ON HSC Fc 8057 Hz Gain -2.7 dB Q 0.87

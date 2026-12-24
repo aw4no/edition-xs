@@ -1,0 +1,15 @@
+# HiFiMAN Edition XS - Club Punch v3
+# Chest-thump kick at 60 Hz like a club system, smooth treble for loud listening.
+# Built from the average of 3 published measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ), Harman target + personal adjustments.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -8.0 dB
+Filter 1: ON LSC Fc 94 Hz Gain 7.1 dB Q 0.76
+Filter 2: ON PK Fc 248 Hz Gain -2.6 dB Q 0.50
+Filter 3: ON PK Fc 934 Hz Gain -1.7 dB Q 4.00
+Filter 4: ON PK Fc 1753 Hz Gain 3.4 dB Q 1.46
+Filter 5: ON PK Fc 2894 Hz Gain -5.0 dB Q 2.99
+Filter 6: ON PK Fc 2629 Hz Gain 1.6 dB Q 0.38
+Filter 7: ON PK Fc 5755 Hz Gain 3.0 dB Q 4.00
+Filter 8: ON PK Fc 6511 Hz Gain -2.5 dB Q 4.00
+Filter 9: ON PK Fc 14389 Hz Gain -3.0 dB Q 0.31
+Filter 10: ON HSC Fc 10621 Hz Gain -2.6 dB Q 0.92

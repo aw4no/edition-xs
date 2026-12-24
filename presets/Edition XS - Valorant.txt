@@ -1,0 +1,15 @@
+# HiFiMAN Edition XS - Valorant
+# Competitive: less sub-bass rumble (gunfire/ults mask less), clean lower mids, +2 dB footstep/reload detail around 2-5 kHz. Use with in-game HRTF on, HeSuVi and crossfeed off.
+# Built from the average of 3 published measurements (oratory1990, Kuulokenurkka, Super Review via AutoEQ), Harman target + personal adjustments.
+# Equalizer APO config. Same 10 filters work in Topping Tune (DX1 II PEQ). Use high gain.
+Preamp: -6.0 dB
+Filter 1: ON LSC Fc 146 Hz Gain 0.3 dB Q 1.00
+Filter 2: ON PK Fc 248 Hz Gain -3.0 dB Q 0.59
+Filter 3: ON PK Fc 933 Hz Gain -1.5 dB Q 4.00
+Filter 4: ON PK Fc 1792 Hz Gain 5.6 dB Q 1.20
+Filter 5: ON PK Fc 2889 Hz Gain -3.5 dB Q 3.34
+Filter 6: ON PK Fc 4035 Hz Gain 2.5 dB Q 4.00
+Filter 7: ON PK Fc 5788 Hz Gain 5.9 dB Q 4.00
+Filter 8: ON PK Fc 6375 Hz Gain -3.5 dB Q 4.00
+Filter 9: ON PK Fc 7500 Hz Gain 0.8 dB Q 4.00
+Filter 10: ON HSC Fc 10693 Hz Gain -3.2 dB Q 0.95
