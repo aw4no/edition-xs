@@ -475,7 +475,8 @@ pub fn run() {
     }
     win::com_init_sta();
     paths::log(&format!("Edition XS v{} started", update::current()));
-    let stale = win::kill_stale_copies();
+    let restarted = std::env::args().any(|a| a == "--restarted");
+    let stale = if restarted { win::kill_other_copies() } else { 0 };
     if stale > 0 {
         paths::log(&format!("closed {stale} copy(ies) left from the previous version"));
         // It was most likely the window: open it again on the new version.

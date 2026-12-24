@@ -64,10 +64,14 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..n])
 }
 
-/// Ends copies of the app still running from an old, replaced exe (left behind by an update).
-/// Returns how many were stopped.
-pub fn kill_stale_copies() -> usize {
+/// After an update: ends the other copies of this app (old windows still running the replaced
+/// exe; the old tray has already exited). Returns how many were stopped.
+pub fn kill_other_copies() -> usize {
     let me = std::process::id();
+    let my_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_else(|| "edition-xs.exe".into());
     let mut n = 0;
     unsafe {
         let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
@@ -75,7 +79,7 @@ pub fn kill_stale_copies() -> usize {
         if Process32FirstW(h, &mut e).is_ok() {
             loop {
                 let name = wide_to_string(&e.szExeFile).to_lowercase();
-                if e.th32ProcessID != me && name.contains("edition-xs") && name.contains("__relocated__") {
+                if e.th32ProcessID != me && name == my_name {
                     if let Ok(p) = OpenProcess(PROCESS_TERMINATE, BOOL::from(false), e.th32ProcessID) {
                         if TerminateProcess(p, 0).is_ok() {
                             n += 1;
