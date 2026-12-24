@@ -254,7 +254,9 @@ impl Engine {
         });
 
         let mut write_err = String::new();
-        if text != self.last_written {
+        // Re-check the file itself so another tool (e.g. the old AutoHotkey switcher) can't leave it wrong.
+        let on_disk_ok = fs::read_to_string(self.active_path()).map(|t| t == text).unwrap_or(false);
+        if text != self.last_written || !on_disk_ok {
             match write_in_place(&self.active_path(), &text) {
                 Ok(()) => {
                     self.last_written = text;
