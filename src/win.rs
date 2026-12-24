@@ -21,7 +21,10 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Descendants, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetForegroundWindow, GetWindowTextW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE,
+    SW_RESTORE,
+};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
@@ -249,6 +252,20 @@ pub fn dolby_select(profile: &str) -> Result<String, String> {
     }
 }
 
+
+/// Restore and focus an existing top-level window with this exact title. False if none is visible.
+pub fn focus_window(title: &str) -> bool {
+    unsafe {
+        match FindWindowW(PCWSTR::null(), &HSTRING::from(title)) {
+            Ok(h) if !h.0.is_null() && IsWindowVisible(h).as_bool() => {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Open a text file in Notepad.
 pub fn edit(p: &Path) {

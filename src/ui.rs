@@ -32,6 +32,7 @@ struct App {
     result: Vec<(f32, f32)>,
     hearing_note: String,
     last_flag: Instant,
+    shown: bool,
 }
 
 fn hearing_save_path() -> std::path::PathBuf {
@@ -67,6 +68,7 @@ impl App {
             result: vec![],
             hearing_note: String::new(),
             last_flag: Instant::now() - Duration::from_secs(10),
+            shown: false,
         }
     }
 
@@ -354,6 +356,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.shown {
+            // Windows sometimes starts a window launched from the tray minimised.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.shown = true;
+        }
         if self.last_status.elapsed() > Duration::from_millis(500) {
             self.status = paths::read_status();
             self.last_status = Instant::now();
@@ -390,7 +398,9 @@ impl eframe::App for App {
 }
 
 pub fn run() -> Result<(), String> {
-    if !win::single_instance("Local\\EditionXS-Window") {
+    // One window: if it is already open, bring it up. If the other copy has no window
+    // (e.g. left over from before an update), open a new one anyway.
+    if !win::single_instance("Local\\EditionXS-Window") && win::focus_window("Edition XS") {
         return Ok(());
     }
     let opts = eframe::NativeOptions {
