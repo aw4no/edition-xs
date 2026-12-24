@@ -68,7 +68,7 @@ impl Default for Loudness {
     fn default() -> Self {
         Loudness {
             enabled: true,
-            reference_db: 0.0,
+            reference_db: -30.0,
             bass_per_db: 0.35,
             treble_per_db: 0.12,
             max_bass_db: 7.0,
@@ -91,6 +91,8 @@ pub struct Config {
     pub auto_update: bool,
     /// Also re-save config.txt after each switch (only needed if APO does not notice active.txt).
     pub nudge_config_txt: bool,
+    /// Part of the Equalizer APO device name that is the Edition XS output (used by "Connect").
+    pub apo_device: String,
     pub loudness: Loudness,
     pub profiles: Vec<Profile>,
     pub rules: Vec<Rule>,
@@ -115,6 +117,7 @@ impl Default for Config {
             personal_eq: true,
             auto_update: true,
             nudge_config_txt: false,
+            apo_device: "DX1".into(),
             loudness: Loudness::default(),
             profiles: vec![
                 p("Impressive", "Edition XS - Impressive v2.txt", true),
@@ -310,6 +313,29 @@ pub fn active_text(a: &ActiveParts) -> String {
     t
 }
 
+// ------------------------------------------------------------------ config.txt
+
+/// Make the device section whose "Device:" line contains `device` include only `include`.
+/// Everything else in config.txt (other devices, MR4 speakers...) is kept as it is.
+/// None if no such device section exists.
+pub fn connect_config_txt(text: &str, device: &str, include: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let dev = device.to_lowercase();
+    let start = lines.iter().position(|l| {
+        let t = l.trim_start().to_lowercase();
+        t.starts_with("device:") && t.contains(&dev)
+    })?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().to_lowercase().starts_with("device:"))
+        .map(|i| start + 1 + i)
+        .unwrap_or(lines.len());
+    let mut out: Vec<String> = lines[..=start].iter().map(|l| l.to_string()).collect();
+    out.push(format!("Include: {include}"));
+    out.extend(lines[end..].iter().map(|l| l.to_string()));
+    Some(out.join("\r\n") + "\r\n")
+}
+
 // ------------------------------------------------------------------ hearing test
 
 /// Reference band and the bands the user matches against it (1/3 octave centres).
@@ -490,11 +516,22 @@ mod tests {
     }
 
     #[test]
+    fn connect_keeps_other_devices() {
+        let t = "Device: Edifier MR4s Realtek USB Audio {e}\r\nInclude: mr4.txt\r\nDevice: Edition XS DX1 II {b}\r\nInclude: old.txt\r\nPreamp: -3 dB";
+        let n = connect_config_txt(t, "dx1", r"XS\active.txt").unwrap();
+        assert_eq!(n, "Device: Edifier MR4s Realtek USB Audio {e}\r\nInclude: mr4.txt\r\nDevice: Edition XS DX1 II {b}\r\nInclude: XS\\active.txt\r\n");
+        let t2 = "Device: Edition XS DX1 II {b}\nInclude: a.txt\nDevice: Other {c}\nInclude: b.txt\n";
+        let n2 = connect_config_txt(t2, "DX1", "X").unwrap();
+        assert_eq!(n2, "Device: Edition XS DX1 II {b}\r\nInclude: X\r\nDevice: Other {c}\r\nInclude: b.txt\r\n");
+        assert!(connect_config_txt("Include: a.txt", "DX1", "X").is_none());
+    }
+
+    #[test]
     fn loudness_curve() {
         let l = Loudness::default();
-        assert_eq!(loudness_gains(&l, 0.0), (0.0, 0.0));
-        assert_eq!(loudness_gains(&l, -10.0), (3.5, 1.0));
-        assert_eq!(loudness_gains(&l, -60.0), (7.0, 3.0));
+        assert_eq!(loudness_gains(&l, -20.0), (0.0, 0.0));
+        assert_eq!(loudness_gains(&l, -40.0), (3.5, 1.0));
+        assert_eq!(loudness_gains(&l, -90.0), (7.0, 3.0));
         let off = Loudness { enabled: false, ..l };
         assert_eq!(loudness_gains(&off, -30.0), (0.0, 0.0));
     }

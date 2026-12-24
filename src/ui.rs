@@ -88,9 +88,14 @@ impl App {
                 .rounding(6.0)
                 .show(ui, |ui| {
                     ui.label(RichText::new(&s.warning).color(Color32::from_rgb(255, 200, 120)));
-                    if ui.button("Fix permissions (admin prompt)").clicked() {
-                        paths::send_command("fix-permissions");
-                    }
+                    ui.horizontal(|ui| {
+                        if s.warning.contains("not using") && ui.button("Connect to Equalizer APO").clicked() {
+                            paths::send_command("connect-apo");
+                        }
+                        if ui.button("Fix permissions (admin prompt)").clicked() {
+                            paths::send_command("fix-permissions");
+                        }
+                    });
                 });
         }
         ui.horizontal(|ui| {
@@ -102,11 +107,16 @@ impl App {
             ui.label(format!("{:.1} dB", s.volume_db));
             ui.end_row();
             ui.label("Loudness EQ");
-            if s.loudness_bass > 0.0 || s.loudness_treble > 0.0 {
-                ui.label(format!("+{:.1} dB bass, +{:.1} dB treble", s.loudness_bass, s.loudness_treble));
-            } else {
-                ui.label("off at this volume");
-            }
+            ui.horizontal(|ui| {
+                if s.loudness_bass > 0.0 || s.loudness_treble > 0.0 {
+                    ui.label(format!("+{:.1} dB bass, +{:.1} dB treble", s.loudness_bass, s.loudness_treble));
+                } else {
+                    ui.label("off at this volume");
+                }
+                if ui.small_button("This is my normal volume").clicked() {
+                    paths::send_command("loudness-ref");
+                }
+            });
             ui.end_row();
             ui.label("Personal EQ");
             ui.label(if s.testing {

@@ -53,6 +53,7 @@ struct Items {
     dolby_auto: CheckMenuItem,
     startup: CheckMenuItem,
     perms: MenuItem,
+    connect: MenuItem,
     log: MenuItem,
     updates: MenuItem,
     quit: MenuItem,
@@ -76,6 +77,7 @@ fn build_menu(cfg: &Config) -> (Menu, Items) {
     let _ = dolby.append(&dolby_movie);
     let startup = CheckMenuItem::new("Start with Windows", true, win::autostart_enabled(), None);
     let perms = MenuItem::new("Fix permissions (admin)", true, None);
+    let connect = MenuItem::new("Connect to Equalizer APO", true, None);
     let log = MenuItem::new("Open log", true, None);
     let updates = MenuItem::new(format!("Check for updates (v{})", update::current()), true, None);
     let quit = MenuItem::new("Quit", true, None);
@@ -89,6 +91,7 @@ fn build_menu(cfg: &Config) -> (Menu, Items) {
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&dolby);
     let _ = menu.append(&startup);
+    let _ = menu.append(&connect);
     let _ = menu.append(&perms);
     let _ = menu.append(&log);
     let _ = menu.append(&updates);
@@ -96,7 +99,7 @@ fn build_menu(cfg: &Config) -> (Menu, Items) {
     let _ = menu.append(&quit);
     (
         menu,
-        Items { auto, profiles, open, dolby_game, dolby_movie, dolby_auto, startup, perms, log, updates, quit },
+        Items { auto, profiles, open, dolby_game, dolby_movie, dolby_auto, startup, perms, connect, log, updates, quit },
     )
 }
 
@@ -207,8 +210,7 @@ impl Engine {
         match fs::read_to_string(&cfg_txt) {
             Ok(t) if t.to_lowercase().contains(r"xs\active.txt") => String::new(),
             Ok(_) => format!(
-                "Equalizer APO is not using Edition XS yet: in the Configuration Editor, under your DX1 II device, \
-                 add an Include of {}",
+                "Equalizer APO is not using Edition XS yet. Click \"Connect to Equalizer APO\" (or add an Include of {} under your DX1 II device in the Configuration Editor).",
                 self.active_path().display()
             ),
             Err(_) => format!("Cannot read {}", cfg_txt.display()),
@@ -379,6 +381,32 @@ impl Engine {
         self.next_update_check = Instant::now();
     }
 
+    /// Point the Edition XS device in config.txt at active.txt (backup kept in XS\config-backup.txt).
+    fn connect_apo(&mut self) {
+        let c = self.apo.join("config.txt");
+        let text = match fs::read_to_string(&c) {
+            Ok(t) => t,
+            Err(e) => return paths::log(&format!("cannot read config.txt: {e}")),
+        };
+        let inc = self.active_path().display().to_string();
+        match core::connect_config_txt(&text, &self.cfg.apo_device, &inc) {
+            Some(new) => {
+                let _ = fs::write(self.xs_dir().join("config-backup.txt"), &text);
+                match write_in_place(&c, &new) {
+                    Ok(()) => paths::log("config.txt now includes active.txt for the Edition XS device"),
+                    Err(e) => {
+                        paths::log(&format!("cannot write config.txt ({e}), asking for permission"));
+                        win::fix_permissions(&self.apo);
+                    }
+                }
+            }
+            None => paths::log(&format!(
+                "no device containing '{}' in config.txt; set apo_device in config.toml",
+                self.cfg.apo_device
+            )),
+        }
+    }
+
     fn pick(&mut self, profile: Option<String>) {
         match profile {
             None => self.manual = None,
@@ -403,6 +431,15 @@ impl Engine {
                 self.last_written.clear();
             }
             "fix-permissions" => win::fix_permissions(&self.apo),
+            "connect-apo" => self.connect_apo(),
+            "loudness-ref" => {
+                if let Some((v, _)) = win::volume_db() {
+                    self.cfg.loudness.reference_db = (v * 2.0).round() / 2.0;
+                    paths::save_config(&self.cfg);
+                    self.cfg_mtime = paths::mtime(&paths::config_path());
+                    paths::log(&format!("loudness reference set to {:.1} dB", self.cfg.loudness.reference_db));
+                }
+            }
             "check-update" => self.check_updates_now(),
             "quit" => return false,
             _ => paths::log(&format!("unknown command {c}")),
@@ -497,6 +534,8 @@ pub fn run() {
                 if !win::set_autostart(on) {
                     items.startup.set_checked(!on);
                 }
+            } else if id == items.connect.id() {
+                eng.command("connect-apo");
             } else if id == items.perms.id() {
                 eng.command("fix-permissions");
             } else if id == items.log.id() {
