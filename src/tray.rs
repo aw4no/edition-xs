@@ -6,6 +6,7 @@ use crate::win::{ApoOnDevice, Output, Playing};
 use crate::{eq, paths, update, win};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -223,8 +224,14 @@ struct Engine {
     apo: PathBuf,
     apo_installed: bool,
     playing: Playing,
+    watcher: win::Watcher,
     switcher: Switcher,
-    last_front: (String, String),
+    /// A mode picked by hand shortly before a restart (update), to pick again.
+    restore: Option<String>,
+    last_snap: core::Snapshot,
+    front_app: (u32, String),
+    suggestion: Option<core::Suggestion>,
+    pending_output: String,
     outputs: Vec<Output>,
     last_output: String,
     apo_state: ApoOnDevice,
@@ -265,8 +272,15 @@ impl Engine {
             apo,
             apo_installed: win::apo_installed(),
             playing: win::watch_playing(),
+            watcher: win::Watcher::new(),
             switcher: Switcher::default(),
-            last_front: Default::default(),
+            restore: paths::read_status()
+                .filter(|s| s.manual && paths::now().saturating_sub(s.time) < 120)
+                .map(|s| s.profile),
+            last_snap: Default::default(),
+            front_app: Default::default(),
+            suggestion: None,
+            pending_output: String::new(),
             outputs: vec![],
             last_output: String::new(),
             apo_state: ApoOnDevice::Unknown,
@@ -361,12 +375,14 @@ impl Engine {
     /// What is running. While this app or the taskbar is in front, the app before it still counts,
     /// so looking at this window does not change anything.
     fn snap(&mut self) -> core::Snapshot {
-        let mut s = win::snapshot();
+        let Some(mut s) = self.watcher.look() else { return self.last_snap.clone() };
         if s.fg_title.is_empty() || s.fg_exe.is_empty() || s.fg_exe == "edition-xs.exe" {
-            (s.fg_exe, s.fg_title) = self.last_front.clone();
+            s.fg_exe = self.last_snap.fg_exe.clone();
+            s.fg_title = self.last_snap.fg_title.clone();
         } else {
-            self.last_front = (s.fg_exe.clone(), s.fg_title.clone());
+            self.front_app = (self.watcher.front_pid, self.watcher.front_exe.clone());
         }
+        self.last_snap = s.clone();
         s
     }
 
@@ -374,7 +390,10 @@ impl Engine {
     fn slow(&mut self) {
         self.outputs = win::outputs();
         if let Some(def) = self.outputs.iter().find(|o| o.default).map(|o| o.name.clone()) {
-            if def != self.last_output {
+            // Two looks in a row: outputs come and go for a moment when something is plugged in.
+            if def != self.last_output && !self.last_output.is_empty() && def != self.pending_output {
+                self.pending_output = def;
+            } else if def != self.last_output {
                 self.last_output = def.clone();
                 if let Some(h) = self.cfg.headphone_for_output(&def).map(|h| h.to_string()) {
                     self.event(format!("Windows now plays to {def}, using {h}"));
@@ -403,11 +422,25 @@ impl Engine {
             self.slow_at = Instant::now() + Duration::from_secs(4);
         }
         let mut snap = self.snap();
-        let playing = self.playing.lock().ok().and_then(|p| p.clone()).unwrap_or_default();
+        let playing = self
+            .playing
+            .lock()
+            .ok()
+            .and_then(|p| p.clone())
+            .filter(|p| p.0.elapsed() < Duration::from_secs(20))
+            .map(|p| p.1)
+            .unwrap_or_default();
         snap.playing = Some(playing.to_lowercase()).filter(|p| !p.is_empty());
         let target = core::decide(&self.cfg, &snap);
         let ms = self.started.elapsed().as_millis() as u64;
+        if let Some(m) = self.restore.take() {
+            self.switcher.step(target.clone(), ms);
+            self.switcher.pick(Some(m));
+        }
         let d = self.switcher.step(target, ms);
+        if !d.manual {
+            self.suggestion = None;
+        }
 
         let hp = self.cfg.current().clone();
         let profile = hp.resolve(d.profile.as_deref().unwrap_or(&hp.default_profile));
@@ -465,6 +498,7 @@ impl Engine {
             active_file: self.active_path().display().to_string(),
             checks: self.checks(&hp),
             history: self.history.clone(),
+            suggestion: self.suggestion.clone(),
             update: self.update_text.clone(),
         };
         // Nobody looking: only write when something changed, plus a sign of life now and then.
@@ -728,7 +762,20 @@ impl Engine {
             "profile" => {
                 self.compare_until = None;
                 self.switcher.pick(Some(v.to_string()));
+                // Picked while using some app? Offer to make it a rule.
+                let (pid, exe) = self.front_app.clone();
+                self.suggestion = (!core::is_everyday_app(&exe) && self.last_snap.processes.contains(&exe.to_lowercase()))
+                    .then(|| core::Suggestion { name: win::app_name(pid, &exe), exe, mode: v.to_string() });
             }
+            "learn" => {
+                if let Some(l) = self.suggestion.take() {
+                    self.cfg.learn(&l);
+                    self.save();
+                    self.switcher.pick(None);
+                    self.event(format!("New rule: {} uses {}", l.name, l.mode));
+                }
+            }
+            "no-learn" => self.suggestion = None,
             "auto" => {
                 self.compare_until = None;
                 self.switcher.pick(None);
@@ -784,6 +831,34 @@ fn write_in_place(p: &Path, text: &str) -> std::io::Result<()> {
     f.flush()
 }
 
+static BEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Starts a fresh copy of the engine and ends this one.
+pub fn restart() -> ! {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--restarted").spawn();
+    }
+    std::process::exit(1)
+}
+
+/// If the main loop has not moved for ten minutes, something in Windows is stuck: start over.
+/// (An open menu, an admin prompt or a slow update can hold it up for a while.)
+fn watchdog() {
+    std::thread::spawn(|| {
+        let (mut last, mut stuck) = (0, 0);
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let now = BEAT.load(Ordering::Relaxed);
+            stuck = if now == last { stuck + 1 } else { 0 };
+            last = now;
+            if stuck >= 20 {
+                paths::log("the engine was stuck, restarting it");
+                restart();
+            }
+        }
+    });
+}
+
 pub fn open_window() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--ui").spawn();
@@ -829,7 +904,10 @@ pub fn run() {
 
     let mut next_tick = Instant::now();
     let mut last_tip = String::new();
+    let mut front = 0;
+    watchdog();
     loop {
+        BEAT.fetch_add(1, Ordering::Relaxed);
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
@@ -874,6 +952,12 @@ pub fn run() {
         }
         if !keep {
             break;
+        }
+        // Another window came to the front: look now and not at the next second.
+        let f = win::foreground();
+        if f != front {
+            front = f;
+            next_tick = Instant::now();
         }
         if Instant::now() >= next_tick {
             eng.reload_config_if_changed();

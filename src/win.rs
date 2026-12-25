@@ -1,7 +1,8 @@
 //! Windows-only helpers: running apps, Windows volume, Dolby Access automation,
 //! autostart, single instance and the one-time permission fix.
 
-use crate::core::{device_match, Config, Snapshot};
+use crate::core::{device_match, looks_like_game, Config, Snapshot};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
@@ -137,23 +138,133 @@ unsafe fn window_pid(h: HWND) -> u32 {
     pid
 }
 
-/// Everything running and what is in front, lowercase.
-pub fn snapshot() -> Snapshot {
-    let procs = processes();
-    let (pid, title) = unsafe {
-        let h = GetForegroundWindow();
-        if h.0.is_null() {
-            (0, String::new())
-        } else {
-            (window_pid(h), window_title(h))
-        }
+/// The window in front, to notice a change at once.
+pub fn foreground() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+unsafe fn fills_monitor(h: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut r = RECT::default();
+    GetWindowRect(h, &mut r).is_ok()
+        && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool()
+        && r.left <= m.rcMonitor.left
+        && r.top <= m.rcMonitor.top
+        && r.right >= m.rcMonitor.right
+        && r.bottom >= m.rcMonitor.bottom
+}
+
+struct Proc {
+    exe: String,
+    path: String,
+    filled: bool,
+    /// Its name, once it was recognised as a game.
+    game: Option<String>,
+}
+
+/// Follows what is running, and works out which programs are games.
+pub struct Watcher {
+    known: Vec<String>,
+    known_at: Option<std::time::Instant>,
+    procs: HashMap<u32, Proc>,
+    pub front_pid: u32,
+    pub front_exe: String,
+    pub front_title: String,
+}
+
+/// Games that Windows has noted for Game Mode and the Game Bar.
+fn windows_game_list() -> Vec<String> {
+    let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"System\GameConfigStore\Children", KEY_READ) else {
+        return vec![];
     };
-    Snapshot {
-        fg_exe: procs.iter().find(|p| p.0 == pid && pid != 0).map(|p| p.1.to_lowercase()).unwrap_or_default(),
-        fg_title: title.to_lowercase(),
-        processes: procs.into_iter().map(|p| p.1.to_lowercase()).collect(),
-        playing: None,
+    k.enum_keys()
+        .flatten()
+        .filter_map(|n| k.open_subkey_with_flags(n, KEY_READ).ok()?.get_value::<String, _>("MatchedExeFullPath").ok())
+        .collect()
+}
+
+impl Watcher {
+    pub fn new() -> Watcher {
+        Watcher {
+            known: vec![],
+            known_at: None,
+            procs: HashMap::new(),
+            front_pid: 0,
+            front_exe: String::new(),
+            front_title: String::new(),
+        }
     }
+
+    /// Everything running and what is in front. None if Windows would not say (then nothing changes).
+    pub fn look(&mut self) -> Option<Snapshot> {
+        let list = processes();
+        if list.len() < 5 {
+            return None;
+        }
+        if self.known_at.is_none_or(|t| t.elapsed().as_secs() > 300) {
+            self.known = windows_game_list();
+            self.known_at = Some(std::time::Instant::now());
+        }
+        let (h, pid, title) = unsafe {
+            let h = GetForegroundWindow();
+            if h.0.is_null() {
+                (h, 0, String::new())
+            } else {
+                (h, window_pid(h), window_title(h))
+            }
+        };
+        let alive: HashSet<u32> = list.iter().map(|p| p.0).collect();
+        self.procs.retain(|p, _| alive.contains(p));
+        for (id, exe) in &list {
+            // Windows reuses process numbers, so the name must still fit.
+            if self.procs.get(id).is_some_and(|p| p.exe == *exe) {
+                continue;
+            }
+            let path = exe_path(*id).unwrap_or_else(|| exe.clone());
+            let mut p = Proc { exe: exe.clone(), path, filled: false, game: None };
+            p.check(&self.known);
+            self.procs.insert(*id, p);
+        }
+        self.front_pid = pid;
+        self.front_exe = String::new();
+        if let Some(p) = self.procs.get_mut(&pid).filter(|_| pid != 0) {
+            self.front_exe = p.exe.clone();
+            if !p.filled && unsafe { fills_monitor(h) } {
+                p.filled = true;
+                p.check(&self.known);
+            }
+        }
+        self.front_title = title;
+        Some(Snapshot {
+            fg_exe: self.front_exe.to_lowercase(),
+            fg_title: self.front_title.to_lowercase(),
+            games: self.procs.values().filter_map(|p| Some((p.exe.to_lowercase(), p.game.clone()?))).collect(),
+            processes: list.into_iter().map(|p| p.1.to_lowercase()).collect(),
+            playing: None,
+        })
+    }
+}
+
+impl Proc {
+    fn check(&mut self, known: &[String]) {
+        if self.game.is_none() && looks_like_game(&self.path, known, self.filled) {
+            self.game = Some(friendly(&self.path, &self.exe));
+        }
+    }
+}
+
+/// A name for people: the description in the exe unless it is the engine's, else the file name.
+fn friendly(path: &str, exe: &str) -> String {
+    description(path)
+        .filter(|d| !["unreal", "bootstrap", "unity"].iter().any(|w| d.to_lowercase().contains(w)))
+        .unwrap_or_else(|| exe.trim_end_matches(".exe").trim_end_matches("-Win64-Shipping").to_string())
+}
+
+pub fn app_name(pid: u32, exe: &str) -> String {
+    friendly(&exe_path(pid).unwrap_or_default(), exe)
 }
 
 /// An app the user can pick from the list.
@@ -281,7 +392,7 @@ pub fn browse_eq() -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ what is playing
 
-pub type Playing = Arc<Mutex<Option<String>>>;
+pub type Playing = Arc<Mutex<Option<(std::time::Instant, String)>>>;
 
 /// Asks Windows every two seconds which song or video is playing (the same thing the volume
 /// flyout shows), on its own thread because the answer can be slow.
@@ -293,7 +404,7 @@ pub fn watch_playing() -> Playing {
         loop {
             let now = now_playing().ok().flatten();
             if let Ok(mut g) = to.lock() {
-                *g = now;
+                *g = now.map(|t| (std::time::Instant::now(), t));
             }
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
@@ -307,10 +418,15 @@ fn now_playing() -> windows::core::Result<Option<String>> {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as State,
     };
     let m = Manager::RequestAsync()?.get()?;
+    // The one Windows shows in its volume flyout first, then any other that is playing.
+    let mut all = vec![];
+    all.extend(m.GetCurrentSession().ok());
     let list = m.GetSessions()?;
     for i in 0..list.Size()? {
-        let s = list.GetAt(i)?;
-        if s.GetPlaybackInfo()?.PlaybackStatus()? != State::Playing {
+        all.extend(list.GetAt(i).ok());
+    }
+    for s in all {
+        if s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() != Some(State::Playing) {
             continue;
         }
         let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.get()) else { continue };

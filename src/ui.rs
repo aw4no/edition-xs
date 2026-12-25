@@ -540,6 +540,25 @@ impl App {
             if !s.playing.is_empty() {
                 ui.add(egui::Label::new(dim(format!("Playing: {}", s.playing))).truncate());
             }
+            if let Some(l) = s.suggestion.as_ref().filter(|_| alive) {
+                egui::Frame::none().fill(Color32::from_rgb(30, 48, 70)).rounding(8.0).inner_margin(Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
+                    row(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("No").clicked() {
+                                paths::send_command("no-learn");
+                                self.status.suggestion = None;
+                            }
+                            if ui.add(primary("Yes, always")).clicked() {
+                                paths::send_command("learn");
+                                self.status.suggestion = None;
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(format!("Always use {} with {}?", l.mode, l.name)).wrap());
+                            });
+                        });
+                    });
+                });
+            }
             let flat = Eq::default();
             let color = if s.comparing { DIM } else { rgb(core::mode_color(&s.profile)) };
             draw_curve(ui, if s.comparing { &flat } else { &self.curve }, color, 130.0);
@@ -1046,7 +1065,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(h("When an app opens, switch the EQ", 17.0));
-                    ui.label(dim("It switches back when the app closes."));
+                    ui.label(dim("It switches back when the app closes. Games are found by themselves."));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.add.is_none() && ui.add(primary("Add an app")).clicked() {
@@ -1103,7 +1122,7 @@ impl App {
         let mut del = None;
         let active = if self.alive() { self.status.active_rules.clone() } else { vec![] };
         for part in 0..2 {
-            let of = |r: &Rule| usize::from(r.process.is_empty());
+            let of = |r: &Rule| usize::from(r.process.is_empty() && !r.any_game);
             let list: Vec<usize> = (0..self.cfg.rules.len()).filter(|&i| of(&self.cfg.rules[i]) == part).collect();
             if part == 1 {
                 card(ui, |ui| {
@@ -1195,7 +1214,8 @@ impl App {
                         r.title = self.words.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect();
                         changed = true;
                     }
-                    if !r.process.is_empty() {
+                    changed |= switch(ui, &mut r.any_game, "Also any game that has no rule of its own (found automatically)");
+                    if !r.process.is_empty() || r.any_game {
                         changed |= switch(ui, &mut r.front_only, "Only while the app is in front");
                     }
                     ui.horizontal(|ui| {

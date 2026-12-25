@@ -107,6 +107,9 @@ pub struct Rule {
     pub enabled: bool,
     /// Exe names (any case).
     pub process: Vec<String>,
+    /// Also applies to any game that is recognised automatically and has no rule of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub any_game: bool,
     /// false: the rule applies while an app is open. true: only while it is the window in front.
     pub front_only: bool,
     /// Words in the song or video that is playing, or in the title of the window in front.
@@ -123,6 +126,7 @@ impl Default for Rule {
             name: String::new(),
             enabled: true,
             process: vec![],
+            any_game: false,
             front_only: false,
             title: vec![],
             profile: None,
@@ -181,6 +185,9 @@ pub struct Config {
     pub nudge_config_txt: bool,
     pub loudness: Loudness,
     pub headphones: Vec<Headphone>,
+    /// Which built-in rules this config has already been given. 0 in files from before v0.4.
+    #[serde(default)]
+    pub rules_version: u32,
     pub rules: Vec<Rule>,
 
     // Settings from before v0.3, read once and turned into a headphone.
@@ -218,6 +225,40 @@ fn edition_xs() -> Headphone {
     }
 }
 
+const RULES_VERSION: u32 = 2;
+
+/// Competitive shooters get the footstep tuning.
+fn shooters() -> Rule {
+    Rule {
+        name: "Shooters".into(),
+        process: s(&[
+            "FortniteClient-Win64-Shipping.exe",
+            "cs2.exe",
+            "r5apex.exe",
+            "r5apex_dx12.exe",
+            "Overwatch.exe",
+            "RainbowSix.exe",
+            "RainbowSix_DX11.exe",
+            "Marvel-Win64-Shipping.exe",
+            "Bodycam-Win64-Shipping.exe",
+            "TslGame.exe",
+            "cod.exe",
+        ]),
+        profile: Some("Valorant".into()),
+        ..Default::default()
+    }
+}
+
+fn any_game() -> Rule {
+    Rule {
+        name: "Any other game".into(),
+        any_game: true,
+        profile: Some("Impressive".into()),
+        dolby: Some("Game".into()),
+        ..Default::default()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -234,6 +275,7 @@ impl Default for Config {
             nudge_config_txt: false,
             loudness: Loudness::default(),
             headphones: vec![edition_xs()],
+            rules_version: RULES_VERSION,
             rules: vec![
                 Rule {
                     name: "Valorant".into(),
@@ -255,6 +297,8 @@ impl Default for Config {
                     dolby: Some("Game".into()),
                     ..Default::default()
                 },
+                shooters(),
+                any_game(),
                 Rule {
                     name: "Movies".into(),
                     process: s(&["vlc.exe", "mpc-hc64.exe", "mpc-be64.exe", "PotPlayerMini64.exe", "mpv.exe"]),
@@ -310,6 +354,18 @@ impl Config {
         }
         self.apo_device = None;
         self.default_profile = None;
+        if self.rules_version < RULES_VERSION {
+            self.rules_version = RULES_VERSION;
+            // Below the user's own app rules, so those keep winning. Apps they already have are left out.
+            let at = self.rules.iter().rposition(|r| !r.process.is_empty()).map_or(0, |i| i + 1);
+            let mut new = shooters();
+            new.process.retain(|p| !self.rules.iter().any(|r| r.process.iter().any(|q| q.eq_ignore_ascii_case(p))));
+            for r in [any_game(), new] {
+                if !self.rules.iter().any(|x| x.name == r.name) && (r.any_game || !r.process.is_empty()) {
+                    self.rules.insert(at, r);
+                }
+            }
+        }
         self.headphones.retain(|h| !h.name.trim().is_empty());
         if self.headphones.is_empty() {
             self.headphones = vec![edition_xs()];
@@ -356,10 +412,12 @@ pub fn device_match(device: &str, want: &str) -> bool {
 
 // ------------------------------------------------------------------ rules
 
-/// What is running right now. All strings lowercase.
+/// What is running right now. All strings lowercase, except the game names.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub processes: Vec<String>,
+    /// Running games that were recognised automatically: (exe, name to show).
+    pub games: Vec<(String, String)>,
     pub fg_exe: String,
     pub fg_title: String,
     /// "title artist" of whatever Windows says is playing (Spotify, browsers, players).
@@ -383,8 +441,10 @@ pub struct Target {
     pub dolby: Option<String>,
     /// Every rule that applies right now.
     pub active: Vec<String>,
-    /// Which app rules are on. When this changes, a mode picked by hand is dropped.
-    pub apps: String,
+    /// The app rules that are on because an app is open. When this changes, a mode picked by hand is dropped.
+    pub apps: Vec<String>,
+    /// Nothing is playing (a pause or the gap between two songs).
+    pub quiet: bool,
 }
 
 fn word_in(title: &str, word: &str) -> bool {
@@ -399,60 +459,83 @@ fn word_in(title: &str, word: &str) -> bool {
     title.split(|c: char| !c.is_alphanumeric()).any(|t| t == w)
 }
 
-fn matches(r: &Rule, s: &Snapshot) -> Option<By> {
+/// Exe name without ".exe" and without the endings Unreal Engine adds, so a rule for the small
+/// starter "b1.exe" also matches the real game "b1-Win64-Shipping.exe".
+fn exe_key(exe: &str) -> String {
+    let e = exe.trim().to_lowercase();
+    let e = e.strip_suffix(".exe").unwrap_or(&e);
+    ["-win64-shipping", "-wingdk-shipping", "-winstore-shipping"]
+        .iter()
+        .find_map(|x| e.strip_suffix(x))
+        .unwrap_or(e)
+        .to_string()
+}
+
+pub fn same_app(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && exe_key(a) == exe_key(b)
+}
+
+struct Hit<'a> {
+    /// Lower wins: the app in front before apps that are merely open, a rule that names the app
+    /// before "any game". Ties go by the order of the list.
+    rank: u8,
+    rule: &'a Rule,
+    by: By,
+    label: String,
+}
+
+fn hit<'a>(r: &'a Rule, s: &Snapshot) -> Option<Hit<'a>> {
     if !r.enabled {
         return None;
     }
-    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b);
-    let app = if r.front_only {
-        r.process.iter().any(|p| same(p, &s.fg_exe))
-    } else {
-        r.process.iter().any(|p| s.processes.iter().any(|q| same(p, q)))
-    };
-    if app && !r.process.is_empty() {
-        return Some(By::App);
+    let front = r.process.iter().any(|p| same_app(p, &s.fg_exe));
+    let open = front || (!r.front_only && r.process.iter().any(|p| s.processes.iter().any(|q| same_app(p, q))));
+    if open {
+        return Some(Hit { rank: if front { 0 } else { 2 }, rule: r, by: By::App, label: r.name.clone() });
     }
-    let hit = |t: &str| r.title.iter().any(|w| word_in(t, w));
+    if r.any_game {
+        let front = s.games.iter().find(|g| g.0 == s.fg_exe);
+        let game = front.or_else(|| s.games.first().filter(|_| !r.front_only));
+        if let Some(g) = game {
+            return Some(Hit { rank: if front.is_some() { 1 } else { 3 }, rule: r, by: By::App, label: g.1.clone() });
+        }
+    }
+    let has = |t: &str| r.title.iter().any(|w| word_in(t, w));
     let playing = s.playing.as_deref().filter(|p| !p.trim().is_empty());
     // When Windows knows the song, a web page that merely mentions "piano" must not switch the EQ.
     // Film sites are still recognised by their window title.
-    let by_title = (playing.is_none() || r.dolby.is_some()) && hit(&s.fg_title);
-    (playing.is_some_and(hit) || by_title).then_some(By::Words)
+    let by_title = (playing.is_none() || r.dolby.is_some()) && has(&s.fg_title);
+    (playing.is_some_and(has) || by_title).then(|| Hit { rank: 2, rule: r, by: By::Words, label: r.name.clone() })
 }
 
-/// The app in front wins over apps that are merely open; after that, the order of the list counts.
 pub fn decide(cfg: &Config, s: &Snapshot) -> Target {
-    let mut hits: Vec<(u8, &Rule, By)> = cfg
-        .rules
-        .iter()
-        .filter_map(|r| {
-            let by = matches(r, s)?;
-            let front = by == By::App && r.process.iter().any(|p| p.trim().eq_ignore_ascii_case(&s.fg_exe));
-            Some((u8::from(!front), r, by))
-        })
-        .collect();
-    hits.sort_by_key(|h| h.0);
-    let mut t = Target { reason: "no rule applies".into(), dolby: cfg.default_dolby.clone(), ..Default::default() };
-    if let Some((_, r, by)) = hits.iter().find(|h| h.1.profile.is_some()) {
-        t.profile = r.profile.clone();
-        t.reason = r.name.clone();
-        t.by = *by;
+    let mut hits: Vec<Hit> = cfg.rules.iter().filter_map(|r| hit(r, s)).collect();
+    hits.sort_by_key(|h| h.rank);
+    let mut t = Target {
+        reason: "no rule applies".into(),
+        dolby: cfg.default_dolby.clone(),
+        quiet: s.playing.is_none(),
+        ..Default::default()
+    };
+    if let Some(h) = hits.iter().find(|h| h.rule.profile.is_some()) {
+        t.profile = h.rule.profile.clone();
+        t.reason = h.label.clone();
+        t.by = h.by;
     }
-    if let Some((_, r, _)) = hits.iter().find(|h| h.1.dolby.is_some()) {
-        t.dolby = r.dolby.clone();
+    if let Some(h) = hits.iter().find(|h| h.rule.dolby.is_some()) {
+        t.dolby = h.rule.dolby.clone();
     }
-    t.active = hits.iter().map(|h| h.1.name.clone()).collect();
-    let mut apps: Vec<&str> =
-        hits.iter().filter(|h| h.2 == By::App && !h.1.front_only).map(|h| h.1.name.as_str()).collect();
-    apps.sort_unstable();
-    t.apps = apps.join("|");
+    t.active = hits.iter().map(|h| h.rule.name.clone()).collect();
+    t.apps = hits.iter().filter(|h| h.by == By::App && !h.rule.front_only).map(|h| h.label.clone()).collect();
+    t.apps.sort_unstable();
+    t.apps.dedup();
     t
 }
 
 /// Turns the moment-to-moment target into calm switching, and remembers a mode picked by hand.
 #[derive(Default)]
 pub struct Switcher {
-    manual: Option<(String, String)>,
+    manual: Option<(String, Vec<String>)>,
     cur: Option<Target>,
     pending: Option<(Target, u64)>,
 }
@@ -466,8 +549,22 @@ pub struct Decision {
     pub target: Target,
 }
 
-/// Switches caused by words in a title must hold this long; apps switch at once.
-const SETTLE_MS: u64 = 2000;
+/// How long a new target must hold before it is followed, in ms.
+fn patience(cur: &Target, new: &Target) -> u64 {
+    if new.apps.iter().any(|a| !cur.apps.contains(a)) {
+        return 0; // an app opened: switch at once
+    }
+    if new.apps != cur.apps {
+        return 4000; // an app closed: games sometimes restart themselves while loading
+    }
+    if new.by == By::App || cur.by == By::App {
+        return 1200; // alt-tab between apps that stay open
+    }
+    if cur.by == By::Words && new.by == By::Nothing && new.quiet {
+        return 15000; // a pause, an ad or the gap between two songs
+    }
+    2000 // another song, or a window title that may just be passing by
+}
 
 impl Switcher {
     pub fn pick(&mut self, mode: Option<String>) {
@@ -476,19 +573,19 @@ impl Switcher {
     }
 
     pub fn step(&mut self, new: Target, now_ms: u64) -> Decision {
+        let same = |a: &Target, b: &Target| {
+            (&a.profile, &a.reason, a.by, &a.dolby, &a.apps) == (&b.profile, &b.reason, b.by, &b.dolby, &b.apps)
+        };
         let cur = self.cur.get_or_insert_with(|| new.clone());
-        if new.profile == cur.profile && new.by == cur.by {
-            *cur = new;
-            self.pending = None;
-        } else if new.apps != cur.apps || new.by == By::App || cur.by == By::App {
+        if same(cur, &new) {
             *cur = new;
             self.pending = None;
         } else {
             let since = match &self.pending {
-                Some((p, t)) if p.profile == new.profile => *t,
+                Some((p, t)) if same(p, &new) => *t,
                 _ => now_ms,
             };
-            if now_ms.saturating_sub(since) >= SETTLE_MS {
+            if now_ms.saturating_sub(since) >= patience(cur, &new) {
                 *cur = new;
                 self.pending = None;
             } else {
@@ -512,6 +609,90 @@ impl Switcher {
                 target: cur.clone(),
             },
         }
+    }
+}
+
+// ------------------------------------------------------------------ recognising games
+
+/// Programs that fill the screen or live in game folders without being games.
+const NOT_GAMES: [&str; 20] = [
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "vlc", "mpv", "potplayermini64", "mpc-hc64", "mpc-be64",
+    "blender", "obs64", "steam", "steamwebhelper", "epicgameslauncher", "riotclientservices", "riot client", "explorer",
+    "edition-xs",
+];
+const NOT_GAME_PARTS: [&str; 6] = ["launcher", "crash", "anticheat", "unins", "setup", "wallpaper"];
+
+/// Is the program at `path` a game? `known` are the games Windows itself has noted for Game Mode.
+/// `filled_screen`: its window has covered a whole monitor. Being in a game folder is not enough,
+/// because tools such as Wallpaper Engine live there too.
+pub fn looks_like_game(path: &str, known: &[String], filled_screen: bool) -> bool {
+    let p = path.to_lowercase().replace('/', "\\");
+    let exe = p.rsplit('\\').next().unwrap_or_default();
+    let stem = exe.strip_suffix(".exe").unwrap_or(exe);
+    if stem.is_empty() || NOT_GAMES.contains(&stem) || NOT_GAME_PARTS.iter().any(|n| stem.contains(n)) {
+        return false;
+    }
+    if exe.ends_with("-win64-shipping.exe") || exe.ends_with("-wingdk-shipping.exe") {
+        return true;
+    }
+    const FOLDERS: [&str; 8] = [
+        "\\steamapps\\common\\",
+        "\\epic games\\",
+        "\\riot games\\",
+        "\\xboxgames\\",
+        "\\gog galaxy\\games\\",
+        "\\gog games\\",
+        "\\ea games\\",
+        "\\ubisoft game launcher\\games\\",
+    ];
+    filled_screen && (known.iter().any(|k| k.eq_ignore_ascii_case(&p)) || FOLDERS.iter().any(|f| p.contains(f)))
+}
+
+/// Apps that are open all day; "always use this mode with it" makes no sense for them.
+pub fn is_everyday_app(exe: &str) -> bool {
+    let e = exe.to_lowercase();
+    let e = e.strip_suffix(".exe").unwrap_or(&e);
+    e.is_empty() || ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "explorer", "edition-xs", "searchhost"].contains(&e)
+}
+
+/// A rule the app offers to make after a mode was picked by hand.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Suggestion {
+    pub exe: String,
+    pub name: String,
+    pub mode: String,
+}
+
+impl Config {
+    /// "Always use this mode with this app": changes the app's own rule, or makes one on top.
+    pub fn learn(&mut self, l: &Suggestion) {
+        let own = |r: &Rule| r.process.iter().any(|p| same_app(p, &l.exe));
+        // A rule for this one app is changed. In a shared rule the other apps must keep their mode.
+        if let Some(r) = self.rules.iter_mut().find(|r| own(r) && r.process.len() == 1) {
+            r.profile = Some(l.mode.clone());
+            r.enabled = true;
+            return;
+        }
+        let dolby = self
+            .rules
+            .iter()
+            .find(|r| own(r))
+            .and_then(|r| r.dolby.clone());
+        for r in &mut self.rules {
+            r.process.retain(|p| !same_app(p, &l.exe));
+        }
+        self.rules.retain(|r| r.any_game || !r.process.is_empty() || !r.title.is_empty());
+        self.rules.insert(
+            0,
+            Rule {
+                name: l.name.clone(),
+                process: vec![l.exe.clone()],
+                profile: Some(l.mode.clone()),
+                dolby,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -806,6 +987,7 @@ pub struct Status {
     pub active_file: String,
     pub checks: Vec<Check>,
     pub history: Vec<Event>,
+    pub suggestion: Option<Suggestion>,
     pub update: String,
 }
 
@@ -816,6 +998,7 @@ mod tests {
     fn snap(procs: &[&str], front: &str, title: &str, playing: Option<&str>) -> Snapshot {
         Snapshot {
             processes: procs.iter().map(|x| x.to_lowercase()).collect(),
+            games: vec![],
             fg_exe: front.to_lowercase(),
             fg_title: title.to_lowercase(),
             playing: playing.map(|p| p.to_lowercase()),
@@ -833,7 +1016,7 @@ mod tests {
         // Open in the background is enough, and it beats a music tab in front.
         let t = decide(&c, &snap(&[VAL, "msedge.exe"], "msedge.exe", "vinahouse remix - youtube", None));
         assert_eq!((mode(&t), t.by), ("Valorant", By::App));
-        assert_eq!(t.apps, "Valorant");
+        assert_eq!(t.apps, ["Valorant"]);
         let t = decide(&c, &snap(&["eldenring.exe"], "eldenring.exe", "", None));
         assert_eq!((mode(&t), t.dolby.as_deref()), ("Impressive", Some("Game")));
     }
@@ -848,7 +1031,7 @@ mod tests {
         c.rules.last_mut().unwrap().front_only = true;
         assert_eq!(mode(&decide(&c, &snap(&["spotify.exe"], "spotify.exe", "", None))), "Basshead");
         let t = decide(&c, &snap(&["spotify.exe"], "explorer.exe", "", None));
-        assert_eq!((mode(&t), t.apps.as_str()), ("-", ""));
+        assert_eq!((mode(&t), t.apps.len()), ("-", 0));
         c.rules.last_mut().unwrap().enabled = false;
         assert_eq!(mode(&decide(&c, &snap(&["spotify.exe"], "spotify.exe", "", None))), "-");
     }
@@ -886,7 +1069,102 @@ mod tests {
         assert_eq!(w.step(song.clone(), 5000).profile.as_deref(), Some("Club Punch"));
         // ...apps switch at once, both ways.
         assert_eq!(w.step(game.clone(), 5100).profile.as_deref(), Some("Valorant"));
-        assert_eq!(w.step(idle.clone(), 6000).profile, None);
+        // A game that restarts itself does not bounce the EQ; one that is really closed lets go.
+        assert_eq!(w.step(idle.clone(), 6000).profile.as_deref(), Some("Valorant"));
+        assert_eq!(w.step(game.clone(), 7000).profile.as_deref(), Some("Valorant"));
+        assert_eq!(w.step(idle.clone(), 8000).profile.as_deref(), Some("Valorant"));
+        assert_eq!(w.step(idle.clone(), 12000).profile, None);
+        // The gap between two songs keeps the music mode; a different song ends it.
+        w.step(song.clone(), 20000);
+        assert_eq!(w.step(song.clone(), 22000).profile.as_deref(), Some("Club Punch"));
+        assert_eq!(w.step(idle.clone(), 23000).profile.as_deref(), Some("Club Punch"));
+        assert_eq!(w.step(idle.clone(), 30000).profile.as_deref(), Some("Club Punch"));
+        assert_eq!(w.step(song.clone(), 31000).profile.as_deref(), Some("Club Punch"));
+        assert_eq!(w.step(idle.clone(), 32000).profile.as_deref(), Some("Club Punch"));
+        assert_eq!(w.step(idle.clone(), 47000).profile, None);
+        w.step(song.clone(), 50000);
+        w.step(song.clone(), 52000);
+        let pop = decide(&c, &snap(&[], "", "", Some("some pop")));
+        w.step(pop.clone(), 53000);
+        assert_eq!(w.step(pop, 55000).profile, None);
+    }
+
+    /// Replays the flicker from a real log: titles flipping every couple of seconds.
+    #[test]
+    fn no_flicker() {
+        let c = Config::default();
+        let mut w = Switcher::default();
+        let (a, b) = (decide(&c, &snap(&[], "", "remix", None)), decide(&c, &snap(&[], "", "", None)));
+        let (mut n, mut last) = (0, w.step(b.clone(), 0).profile);
+        for t in 1..200u64 {
+            let d = w.step(if t / 2 % 2 == 0 { a.clone() } else { b.clone() }, t * 1000).profile;
+            n += u32::from(d != last);
+            last = d;
+        }
+        assert_eq!(n, 0);
+        // Two apps with rules, quick alt-tabs: only a stay counts.
+        let mut c = Config::default();
+        c.rules.push(Rule { name: "Spotify".into(), process: s(&["Spotify.exe"]), profile: Some("Basshead".into()), ..Default::default() });
+        let both = [VAL, "spotify.exe"];
+        let (v, m) = (decide(&c, &snap(&both, VAL, "", None)), decide(&c, &snap(&both, "spotify.exe", "", None)));
+        let mut w = Switcher::default();
+        w.step(v.clone(), 0);
+        assert_eq!(w.step(m.clone(), 100).profile.as_deref(), Some("Valorant"));
+        assert_eq!(w.step(v, 900).profile.as_deref(), Some("Valorant"));
+        w.step(m.clone(), 2000);
+        assert_eq!(w.step(m, 3200).profile.as_deref(), Some("Basshead"));
+    }
+
+    #[test]
+    fn any_game_rule() {
+        let c = Config::default();
+        let mut x = snap(&["foo.exe", "spotify.exe"], "foo.exe", "", Some("a remix"));
+        assert_eq!(mode(&decide(&c, &x)), "Club Punch");
+        x.games = vec![("foo.exe".into(), "Foo Quest".into())];
+        let t = decide(&c, &x);
+        assert_eq!((mode(&t), t.reason.as_str(), t.dolby.as_deref()), ("Impressive", "Foo Quest", Some("Game")));
+        // A rule that names the game wins over "any game", wherever it is in the list.
+        let mut x = snap(&["fortniteclient-win64-shipping.exe"], "fortniteclient-win64-shipping.exe", "", None);
+        x.games = vec![("fortniteclient-win64-shipping.exe".into(), "Fortnite".into())];
+        let mut c2 = c.clone();
+        c2.rules.reverse();
+        assert_eq!((mode(&decide(&c, &x)), mode(&decide(&c2, &x))), ("Valorant", "Valorant"));
+    }
+
+    #[test]
+    fn game_detection() {
+        let known = [r"D:\Stuff\Odd\odd.exe".to_string()];
+        let g = |p: &str, full| looks_like_game(p, &known, full);
+        assert!(g(r"F:\fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe", false));
+        assert!(g(r"D:\Steam\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe", true));
+        assert!(!g(r"D:\Steam\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe", false));
+        assert!(!g(r"D:\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe", true));
+        assert!(g(r"d:\stuff\odd\ODD.exe", true));
+        assert!(!g(r"C:\Program Files\Google\Chrome\chrome.exe", true));
+        assert!(!g("", true));
+    }
+
+    #[test]
+    fn exe_names() {
+        assert!(same_app("b1.exe", "b1-win64-shipping.exe") && same_app("CS2", "cs2.exe"));
+        assert!(!same_app("", "") && !same_app("a.exe", "ab.exe"));
+    }
+
+    #[test]
+    fn learning() {
+        let mut c = Config::default();
+        let l = |exe: &str, mode: &str| Suggestion { exe: exe.into(), name: "N".into(), mode: mode.into() };
+        let n = c.rules.len();
+        c.learn(&l("valorant-win64-shipping.exe", "Harman"));
+        assert_eq!((c.rules.len(), c.rules[0].profile.as_deref()), (n, Some("Harman")));
+        // Taken out of a shared rule, keeping its Dolby setting; the others stay.
+        c.learn(&l("eldenring.exe", "Basshead"));
+        assert_eq!((c.rules.len(), c.rules[0].dolby.as_deref()), (n + 1, Some("Game")));
+        assert_eq!(mode(&decide(&c, &snap(&["eldenring.exe"], "eldenring.exe", "", None))), "Basshead");
+        assert_eq!(mode(&decide(&c, &snap(&["gow.exe"], "gow.exe", "", None))), "Impressive");
+        c.learn(&l("new.exe", "Harman"));
+        c.learn(&l("new.exe", "Valorant"));
+        assert_eq!(c.rules.len(), n + 2);
     }
 
     #[test]
@@ -907,10 +1185,11 @@ mod tests {
         assert_eq!(w.step(game.clone(), 20000).profile.as_deref(), Some("Valorant"));
         w.pick(Some("Harman".into()));
         assert_eq!(w.step(game.clone(), 21000).profile.as_deref(), Some("Harman"));
-        assert_eq!(w.step(idle.clone(), 22000).profile, None);
+        w.step(idle.clone(), 22000);
+        assert_eq!(w.step(idle.clone(), 26000).profile, None);
         w.pick(Some("Harman".into()));
         w.pick(None);
-        assert!(!w.step(idle, 23000).manual);
+        assert!(!w.step(idle, 27000).manual);
     }
 
     #[test]
@@ -941,7 +1220,9 @@ profile = "Valorant"
         let h = c.current();
         assert_eq!((h.name.as_str(), h.device.as_str(), h.default_profile.as_str()), ("Edition XS", "DX1", "Impressive"));
         assert_eq!(h.resolve("mine").file, "mine.txt");
-        assert!(c.rules[0].enabled && c.rules.len() == 1 && !c.loudness.enabled);
+        assert!(c.rules[0].enabled && c.rules[0].name == "Valorant" && !c.loudness.enabled);
+        // The new built-in rules are added once, below the user's own.
+        assert_eq!(c.rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Valorant", "Shooters", "Any other game"]);
         // Saved and read back, nothing changes any more.
         let t = toml::to_string_pretty(&c).unwrap();
         assert!(!t.contains("apo_device"));
