@@ -1,51 +1,38 @@
 # Edition XS
 
-A small tray app (one ~3 MB exe, written in Rust) for the HiFiMAN Edition XS that drives Equalizer APO:
+A small Windows tray app (one exe, written in Rust) that drives [Equalizer APO](https://sourceforge.net/projects/equalizerapo/). Made for the HiFiMAN Edition XS, works with any headphone or IEM.
 
-1. **Auto EQ switching.** Picks a profile from the app in front or the game running. Valorant → Valorant tuning; everything else → Impressive v2; music titles → Club Punch or Harman. Rules live in `config.toml`. The default profiles are tuned for the CustomCans SG41 supergrille mod with stock pads; the stock-headphone versions ship too (same file names without "CustomCans") if you want to point a profile at them.
-2. **Loudness EQ.** Adds a little bass and treble as you turn Windows volume down, so quiet listening doesn't sound thin.
-3. **Personal hearing EQ.** A treble-matching test (1 kHz reference against 2–16 kHz bands) finds the peaks and dips that come from your own ears and fit, then writes a small EQ that runs on top of every profile.
-4. **Dolby Access automation.** Switches Dolby Access to *Game* for Atmos games and *Movie* for video players and streaming sites.
-
-It updates itself from this repo's GitHub Releases.
+- **App rules.** "When this app opens, switch to this EQ", plus the Dolby Access profile if you want. It switches back when the app closes. Rules can also react to the song or video that is playing.
+- **Any headphone.** Drop an EQ file on the window (Equalizer APO, AutoEq, squig.link export, GraphicEQ), or search the [AutoEq](https://github.com/jaakkopasanen/AutoEq) database. The modes (Impressive, Club Punch, Basshead, Valorant) then work on top of it. If each headphone has its own output, the app follows the Windows output.
+- **You can see that it works.** The Home page shows a live level meter, the EQ curve that is really on disk, a check of every link in the chain with a button to fix it, and a list of what it did. "Hear it without EQ" compares at the same loudness. The tray icon takes the colour of the mode and gets an orange dot when something is wrong.
+- **Hearing test.** Finds the treble peaks that come from your own ears and evens them out, separately for each headphone.
+- **Quiet listening.** Optional bass and treble lift when Windows volume is low.
+- **Updates itself** from this repo's releases.
 
 ## Install
 
-1. Download `edition-xs.exe` from [Releases](https://github.com/aw4no/edition-xs/releases/latest), put it anywhere (e.g. `C:\XS EQ Switcher`) and run it. On first run it adds itself to startup and opens its window.
-2. In the **Equalizer APO Configuration Editor**, under your DX1 II / Edition XS device, add one row:
-   `Include: C:\Program Files\EqualizerAPO\config\XS\active.txt`
-   and remove the other EQ rows for that device (presets and HeSuVi are included through `active.txt`).
-3. If the window says it can't write files, click **Fix permissions** and accept the admin prompt (once).
+1. Install Equalizer APO and tick your headphone's output in its device list.
+2. Download `edition-xs.exe` from [Releases](https://github.com/aw4no/edition-xs/releases/latest) and run it. It adds itself to start-up and opens its window.
+3. If the Home page shows a red or orange dot, press the button next to it. "Connect" makes Equalizer APO load this app's file for your output (your old `config.txt` is backed up; other outputs are not touched).
 
-In HeSuVi, keep the "Beforehand" box empty, otherwise the EQ gets applied twice.
+Clicking the tray icon opens the window. Right-click for quick switching.
+
+## Good to know
+
+- The Edition XS presets are tuned for the CustomCans SG41 supergrille mod with stock pads. The stock-grille versions ship too (same file names without "CustomCans").
+- A mode you pick by hand stays until an app with its own rule opens or closes, or until you choose Automatic.
+- If several rules apply, the app in front wins, then the one higher in the list.
+- Dolby Access has to be open (minimised is fine) for its profile to be switched. The app opens it minimised at start-up; you can turn that off.
 
 ## Files
 
 | Where | What |
 |---|---|
-| `%APPDATA%\edition-xs\config.toml` | profiles, rules, loudness, options (reloaded on save) |
-| `%APPDATA%\edition-xs\log.txt` | what it switched and why |
-| `<APO config>\XS\active.txt` | written by the app; the one file APO includes |
-| `<APO config>\XS\presets\` | the EQ presets |
-| `<APO config>\XS\personal.txt` | your hearing-test EQ |
-
-## Rules
-
-```toml
-[[rules]]
-name = "Valorant"
-process = ["VALORANT-Win64-Shipping.exe"]
-profile = "Valorant"
-
-[[rules]]
-name = "Movies"
-process = ["vlc.exe"]
-title = ["netflix", "prime video"]
-dolby = "Movie"
-```
-
-The first matching rule decides the profile, and the first matching rule that sets `dolby` decides the Dolby profile. A pick you make from the tray menu stays until the automatic choice changes.
+| `%APPDATA%\edition-xs\config.toml` | all settings (reloaded when saved) |
+| `%APPDATA%\edition-xs\log.txt` | what it did and why |
+| `<APO config>\XS\active.txt` | written by the app; the one file Equalizer APO loads |
+| `<APO config>\XS\presets\` | EQ files, one folder per added headphone |
 
 ## Build
 
-CI on `windows-latest` builds every push; a `v*` tag publishes a release. Locally: `cargo build --release`.
+`cargo build --release` on Windows. CI builds every push, and publishes a release when the version in `Cargo.toml` is new. On other systems `cargo run` opens the window with stand-in data, which is handy for working on the interface.

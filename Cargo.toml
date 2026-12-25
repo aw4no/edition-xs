@@ -1,6 +1,6 @@
 [package]
 name = "edition-xs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Auto EQ switching, loudness compensation, Dolby profile automation and a personal hearing EQ for the HiFiMAN Edition XS on Equalizer APO"
 license = "MIT"
@@ -11,13 +11,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 semver = "1"
+ureq = "2.10"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 cpal = "0.15"
 tray-icon = "0.19"
 winreg = "0.52"
-ureq = "2.10"
 self-replace = "1.5"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -35,7 +35,19 @@ windows = { version = "0.58", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Gdi",
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
 ] }
+
+# Only used to draw the window during development; the app itself is Windows-only.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11"] }
 
 [profile.release]
 opt-level = "s"

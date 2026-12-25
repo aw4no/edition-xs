@@ -1,43 +1,39 @@
-//! The always-on tray engine: watches apps, Windows volume and Dolby, and writes
+//! The always-on tray engine: watches apps, music, the Windows output and Dolby, and writes
 //! <APO config>\XS\active.txt (in place, only when it changes).
 
-use crate::core::{self, ActiveParts, Config, Status, Target, PRESETS};
-use crate::{paths, update, win};
+use crate::core::{self, ActiveParts, By, Check, Config, Decision, Event, Level, Status, Switcher, PRESETS};
+use crate::win::{ApoOnDevice, Output, Playing};
+use crate::{eq, paths, update, win};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
 
-fn icon() -> Icon {
-    // 32x32: dark rounded square with a white headphone arc and two cups.
+/// Dark rounded square with a headphone. The ear cups take the colour of the EQ mode; an orange
+/// dot in the corner means something needs attention.
+fn icon(cups: [u8; 3], trouble: bool) -> Icon {
     let n = 32usize;
     let mut px = vec![0u8; n * n * 4];
     for y in 0..n {
         for x in 0..n {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let i = (y * n + x) * 4;
-            let corner = {
-                let cx = fx.clamp(6.0, 26.0);
-                let cy = fy.clamp(6.0, 26.0);
-                ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= 6.0
-            };
-            if !corner {
-                continue;
-            }
-            let mut c = [24u8, 26, 32, 255];
-            let r = ((fx - 16.0).powi(2) + (fy - 17.0).powi(2)).sqrt();
-            let arc = fy <= 18.0 && (9.0..=11.6).contains(&r);
-            let cup = (fy >= 16.0 && fy <= 26.0) && ((fx >= 5.0 && fx <= 10.0) || (fx >= 22.0 && fx <= 27.0));
-            if arc || cup {
+            let d = |cx: f32, cy: f32| ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let mut c = if d(fx.clamp(6.0, 26.0), fy.clamp(6.0, 26.0)) <= 6.0 { [24, 26, 32, 255] } else { [0; 4] };
+            let r = d(16.0, 17.0);
+            if fy <= 18.0 && (9.0..=11.6).contains(&r) {
                 c = [235, 238, 245, 255];
             }
-            if cup && fy > 18.0 && ((fx > 6.5 && fx < 8.5) || (fx > 23.5 && fx < 25.5)) {
-                c = [90, 170, 255, 255];
+            if (16.0..=26.0).contains(&fy) && ((5.0..=11.0).contains(&fx) || (21.0..=27.0).contains(&fx)) {
+                c = [cups[0], cups[1], cups[2], 255];
             }
+            if trouble && d(25.0, 25.0) <= 7.0 {
+                c = if d(25.0, 25.0) <= 5.5 { [255, 150, 40, 255] } else { [24, 26, 32, 255] };
+            }
+            let i = (y * n + x) * 4;
             px[i..i + 4].copy_from_slice(&c);
         }
     }
@@ -45,62 +41,71 @@ fn icon() -> Icon {
 }
 
 struct Items {
-    auto: CheckMenuItem,
-    profiles: Vec<(String, CheckMenuItem)>,
+    /// What the menu was built from, to know when to rebuild it.
+    key: String,
     open: MenuItem,
-    dolby_game: MenuItem,
-    dolby_movie: MenuItem,
-    dolby_auto: CheckMenuItem,
+    auto: CheckMenuItem,
+    modes: Vec<(String, CheckMenuItem)>,
+    headphones: Vec<(String, CheckMenuItem)>,
+    dolby: Vec<(&'static str, MenuItem)>,
     startup: CheckMenuItem,
-    perms: MenuItem,
-    connect: MenuItem,
-    log: MenuItem,
     updates: MenuItem,
     quit: MenuItem,
 }
 
-fn build_menu(cfg: &Config) -> (Menu, Items) {
-    let menu = Menu::new();
-    let open = MenuItem::new("Open Edition XS…", true, None);
-    let auto = CheckMenuItem::new("Auto switch", true, true, None);
-    let mut profiles = vec![];
-    for p in &cfg.profiles {
-        let it = CheckMenuItem::new(&p.name, true, false, None);
-        profiles.push((p.name.clone(), it));
-    }
-    let dolby = Submenu::new("Dolby Access", true);
-    let dolby_auto = CheckMenuItem::new("Switch automatically", true, cfg.dolby_enabled, None);
-    let dolby_game = MenuItem::new("Game now", true, None);
-    let dolby_movie = MenuItem::new("Movie now", true, None);
-    let _ = dolby.append(&dolby_auto);
-    let _ = dolby.append(&dolby_game);
-    let _ = dolby.append(&dolby_movie);
-    let startup = CheckMenuItem::new("Start with Windows", true, win::autostart_enabled(), None);
-    let perms = MenuItem::new("Fix permissions (admin)", true, None);
-    let connect = MenuItem::new("Connect to Equalizer APO", true, None);
-    let log = MenuItem::new("Open log", true, None);
-    let updates = MenuItem::new(format!("Check for updates (v{})", update::current()), true, None);
-    let quit = MenuItem::new("Quit", true, None);
+fn menu_key(cfg: &Config) -> String {
+    let h = cfg.current();
+    let mut k = h.name.clone();
+    h.profiles.iter().for_each(|p| k += &format!("|{}", p.name));
+    cfg.headphones.iter().for_each(|h| k += &format!("/{}", h.name));
+    k
+}
 
+fn build_menu(cfg: &Config) -> (Menu, Items) {
+    // '&' marks a keyboard letter in Windows menus.
+    let esc = |s: &str| s.replace('&', "&&");
+    let menu = Menu::new();
+    let open = MenuItem::new("Open Edition XS", true, None);
+    let auto = CheckMenuItem::new("Automatic", true, true, None);
+    let modes: Vec<_> = cfg
+        .current()
+        .profiles
+        .iter()
+        .map(|p| (p.name.clone(), CheckMenuItem::new(esc(&p.name), true, false, None)))
+        .collect();
+    let headphones: Vec<_> = cfg
+        .headphones
+        .iter()
+        .map(|h| (h.name.clone(), CheckMenuItem::new(esc(&h.name), true, h.name == cfg.headphone, None)))
+        .collect();
+    let hp = Submenu::new("Headphone", true);
+    for (_, it) in &headphones {
+        let _ = hp.append(it);
+    }
+    let dolby: Vec<_> = ["Game", "Movie", "Music"].into_iter().map(|d| (d, MenuItem::new(d, true, None))).collect();
+    let dm = Submenu::new("Dolby Atmos profile", true);
+    for (_, it) in &dolby {
+        let _ = dm.append(it);
+    }
+    let startup = CheckMenuItem::new("Start with Windows", true, win::autostart_enabled(), None);
+    let updates = MenuItem::new(format!("Check for updates (v{})", update::current()), true, None);
+    let quit = MenuItem::new("Quit (EQ stays as it is)", true, None);
+
+    let sep = || PredefinedMenuItem::separator();
     let _ = menu.append(&open);
-    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&sep());
     let _ = menu.append(&auto);
-    for (_, it) in &profiles {
+    for (_, it) in &modes {
         let _ = menu.append(it);
     }
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&dolby);
+    let _ = menu.append(&sep());
+    let _ = menu.append(&hp);
+    let _ = menu.append(&dm);
+    let _ = menu.append(&sep());
     let _ = menu.append(&startup);
-    let _ = menu.append(&connect);
-    let _ = menu.append(&perms);
-    let _ = menu.append(&log);
     let _ = menu.append(&updates);
-    let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit);
-    (
-        menu,
-        Items { auto, profiles, open, dolby_game, dolby_movie, dolby_auto, startup, perms, connect, log, updates, quit },
-    )
+    (menu, Items { key: menu_key(cfg), open, auto, modes, headphones, dolby, startup, updates, quit })
 }
 
 enum UpdMsg {
@@ -109,69 +114,190 @@ enum UpdMsg {
     Err(String),
 }
 
+enum DolbyJob {
+    Open,
+    Select(String),
+}
+
+/// Talks to Dolby Access on its own thread, because that can take seconds.
+struct Dolby {
+    tx: Sender<DolbyJob>,
+    rx: Receiver<Result<Option<String>, String>>,
+    installed: bool,
+    open: bool,
+    applied: Option<String>,
+    busy: bool,
+    fails: u32,
+    retry_at: Instant,
+    error: String,
+}
+
+impl Dolby {
+    fn new() -> Dolby {
+        let (tx, jobs) = channel::<DolbyJob>();
+        let (done, rx) = channel();
+        std::thread::spawn(move || {
+            for j in jobs {
+                let _ = done.send(match j {
+                    DolbyJob::Open => win::dolby_open_minimised().map(|_| None),
+                    DolbyJob::Select(p) => win::dolby_select(&p).map(|_| Some(p)),
+                });
+            }
+        });
+        Dolby {
+            tx,
+            rx,
+            installed: win::dolby_installed(),
+            open: false,
+            applied: None,
+            busy: false,
+            fails: 0,
+            retry_at: Instant::now(),
+            error: String::new(),
+        }
+    }
+
+    fn send(&mut self, j: DolbyJob) {
+        if !self.busy {
+            self.busy = self.tx.send(j).is_ok();
+        }
+    }
+
+    /// Returns a line for the history when the profile changed.
+    fn step(&mut self, want: Option<&str>) -> Option<String> {
+        let mut said = None;
+        while let Ok(r) = self.rx.try_recv() {
+            self.busy = false;
+            match r {
+                Ok(p) => {
+                    self.error.clear();
+                    self.fails = 0;
+                    if let Some(p) = p {
+                        said = Some(format!("Dolby Atmos set to {p}"));
+                        self.applied = Some(p);
+                    }
+                }
+                Err(e) => {
+                    if self.error != e {
+                        paths::log(&format!("Dolby: {e}"));
+                    }
+                    self.error = e;
+                    self.fails += 1;
+                    // Trying makes the Dolby window blink, so back off and then give up until asked again.
+                    let wait = [15, 60, 300].get(self.fails as usize - 1).copied().unwrap_or(24 * 3600);
+                    self.retry_at = Instant::now() + Duration::from_secs(wait);
+                }
+            }
+        }
+        let was_open = self.open;
+        self.open = win::dolby_is_open();
+        if self.open && !was_open {
+            self.fails = 0;
+            self.retry_at = Instant::now();
+            self.applied = None; // it may have been changed by hand
+        }
+        if let Some(w) = want {
+            if self.open && !self.busy && self.applied.as_deref() != Some(w) && Instant::now() >= self.retry_at {
+                self.send(DolbyJob::Select(w.to_string()));
+            }
+        }
+        said
+    }
+}
+
+/// Everything active.txt depends on; it is only worked out again when this changes.
+#[derive(Clone, PartialEq, Default)]
+struct WriteKey {
+    headphone: String,
+    profile: core::Profile,
+    personal: Option<(PathBuf, Option<SystemTime>)>,
+    hesuvi: bool,
+    loud: (f32, f32),
+    compare: bool,
+}
+
 struct Engine {
     cfg: Config,
     cfg_mtime: Option<SystemTime>,
+    cfg_error: String,
     apo: PathBuf,
-    manual: Option<(String, String)>, // (profile, auto target profile when it was picked)
-    last_title: String,
-    last_written: String,
-    dolby_tx: Sender<String>,
-    dolby_rx: Receiver<Result<String, String>>,
-    dolby_applied: Option<String>,
-    dolby_pending: Option<String>,
-    dolby_retry_at: Instant,
-    dolby_status: String,
+    apo_installed: bool,
+    playing: Playing,
+    switcher: Switcher,
+    last_front: (String, String),
+    outputs: Vec<Output>,
+    last_output: String,
+    apo_state: ApoOnDevice,
+    connected: Result<bool, String>,
+    slow_at: Instant,
+    written: Option<WriteKey>,
+    write_error: String,
+    file_state: Result<usize, String>,
+    level: f64,
+    compare_until: Option<Instant>,
+    announced: Option<(String, String, bool, By)>,
+    dolby: Dolby,
+    history: Vec<Event>,
     upd_tx: Sender<UpdMsg>,
     upd_rx: Receiver<UpdMsg>,
     update_text: String,
     next_update_check: Instant,
     manual_update: bool,
+    ready_update: Option<update::Release>,
     status: Status,
-    warning: String,
+    status_at: Instant,
+    started: Instant,
 }
 
 impl Engine {
     fn new() -> Engine {
-        let mut cfg = paths::load_config();
-        if cfg.migrate_customcans() {
+        let fresh = !paths::config_path().exists();
+        let cfg = paths::load_config();
+        if fresh {
             paths::save_config(&cfg);
-            paths::log("all profiles now use the CustomCans tuning");
         }
         let apo = win::apo_config_dir(&cfg);
-        let (dolby_tx, worker_rx) = channel::<String>();
-        let (worker_tx, dolby_rx) = channel();
-        std::thread::spawn(move || {
-            for prof in worker_rx {
-                let r = win::dolby_select(&prof);
-                let _ = worker_tx.send(r);
-            }
-        });
         let (upd_tx, upd_rx) = channel();
         let mut e = Engine {
             cfg_mtime: paths::mtime(&paths::config_path()),
             cfg,
+            cfg_error: String::new(),
             apo,
-            manual: None,
-            last_title: String::new(),
-            last_written: String::new(),
-            dolby_tx,
-            dolby_rx,
-            dolby_applied: None,
-            dolby_pending: None,
-            dolby_retry_at: Instant::now(),
-            dolby_status: String::new(),
+            apo_installed: win::apo_installed(),
+            playing: win::watch_playing(),
+            switcher: Switcher::default(),
+            last_front: Default::default(),
+            outputs: vec![],
+            last_output: String::new(),
+            apo_state: ApoOnDevice::Unknown,
+            connected: Ok(true),
+            slow_at: Instant::now(),
+            written: None,
+            write_error: String::new(),
+            file_state: Ok(0),
+            level: 0.0,
+            compare_until: None,
+            announced: None,
+            dolby: Dolby::new(),
+            history: paths::read_status().map(|s| s.history).unwrap_or_default(),
             upd_tx,
             upd_rx,
             update_text: String::new(),
             next_update_check: Instant::now() + Duration::from_secs(15),
             manual_update: false,
+            ready_update: None,
             status: Status::default(),
-            warning: String::new(),
+            status_at: Instant::now(),
+            started: Instant::now(),
         };
+        // Before v0.3 there was one hearing-test EQ for everything.
+        let old = e.xs_dir().join("personal.txt");
+        if old.exists() {
+            let _ = fs::rename(&old, paths::personal_file(&e.apo, &e.cfg.headphone));
+        }
         e.install_presets();
-        if let Ok(old) = fs::read_to_string(e.active_path()) {
-            e.last_written = old;
+        if e.cfg.dolby_enabled && e.cfg.open_dolby && e.dolby.installed && e.cfg.rules.iter().any(|r| r.dolby.is_some()) {
+            e.dolby.send(DolbyJob::Open);
         }
         e
     }
@@ -199,187 +325,351 @@ impl Engine {
         }
     }
 
-    fn reload_config_if_changed(&mut self) -> bool {
+    fn save(&mut self) {
+        paths::save_config(&self.cfg);
+        self.cfg_mtime = paths::mtime(&paths::config_path());
+    }
+
+    fn reload_config_if_changed(&mut self) {
         let m = paths::mtime(&paths::config_path());
-        if m != self.cfg_mtime {
-            self.cfg_mtime = m;
-            self.cfg = paths::load_config();
-            self.apo = win::apo_config_dir(&self.cfg);
-            paths::log("config reloaded");
-            return true;
+        if m == self.cfg_mtime {
+            return;
         }
-        false
-    }
-
-    fn check_apo_config(&self) -> String {
-        let cfg_txt = self.apo.join("config.txt");
-        match fs::read_to_string(&cfg_txt) {
-            Ok(t) if t.to_lowercase().contains(r"xs\active.txt") => String::new(),
-            Ok(_) => format!(
-                "Equalizer APO is not using Edition XS yet. Click \"Connect to Equalizer APO\" (or add an Include of {} under your DX1 II device in the Configuration Editor).",
-                self.active_path().display()
-            ),
-            Err(_) => format!("Cannot read {}", cfg_txt.display()),
+        self.cfg_mtime = m;
+        match paths::read_config() {
+            Ok(c) => {
+                self.cfg = c.unwrap_or_default();
+                self.cfg_error.clear();
+                self.apo = win::apo_config_dir(&self.cfg);
+                self.slow_at = Instant::now();
+                self.written = None;
+            }
+            Err(e) => {
+                // Keep going with the last good settings.
+                paths::log(&format!("config.toml has an error, keeping the previous settings: {e}"));
+                self.cfg_error = e;
+            }
         }
     }
 
-    /// What is running. While this app's own window, its menu or the taskbar is in front, the
-    /// previous app still counts, so picking a profile does not itself change the automatic choice.
+    fn event(&mut self, text: String) {
+        paths::log(&text);
+        self.history.insert(0, Event { t: paths::now(), text });
+        self.history.truncate(30);
+    }
+
+    /// What is running. While this app or the taskbar is in front, the app before it still counts,
+    /// so looking at this window does not change anything.
     fn snap(&mut self) -> core::Snapshot {
         let mut s = win::snapshot();
-        if s.fg_title.is_empty() || s.fg_title == "edition xs" {
-            s.fg_title = self.last_title.clone();
+        if s.fg_title.is_empty() || s.fg_exe.is_empty() || s.fg_exe == "edition-xs.exe" {
+            (s.fg_exe, s.fg_title) = self.last_front.clone();
         } else {
-            self.last_title = s.fg_title.clone();
+            self.last_front = (s.fg_exe.clone(), s.fg_title.clone());
         }
         s
     }
 
+    /// Slower checks, every few seconds: outputs, Equalizer APO, the files on disk.
+    fn slow(&mut self) {
+        self.outputs = win::outputs();
+        if let Some(def) = self.outputs.iter().find(|o| o.default).map(|o| o.name.clone()) {
+            if def != self.last_output {
+                self.last_output = def.clone();
+                if let Some(h) = self.cfg.headphone_for_output(&def).map(|h| h.to_string()) {
+                    self.event(format!("Windows now plays to {def}, using {h}"));
+                    self.cfg.headphone = h;
+                    self.save();
+                }
+            }
+        }
+        let dev = self.cfg.current().device.clone();
+        self.apo_state = self.output(&dev).map_or(ApoOnDevice::Unknown, |o| win::apo_on_device(&o.id));
+        self.connected = fs::read(self.apo.join("config.txt"))
+            .map(|t| core::is_connected(&eq::decode(&t), &dev))
+            .map_err(|e| e.to_string());
+        // If something else touched our file, write it again.
+        self.written = None;
+    }
+
+    fn output(&self, device: &str) -> Option<&Output> {
+        self.outputs.iter().find(|o| core::device_match(&o.name, device))
+    }
+
     fn tick(&mut self) {
-        let snap = self.snap();
-        let auto = core::decide(&self.cfg, &snap);
-        // A manual pick holds until the automatic choice itself changes.
-        if let Some((_, at)) = &self.manual {
-            if *at != auto.profile {
-                self.manual = None;
-            }
+        let slow = Instant::now() >= self.slow_at;
+        if slow {
+            self.slow();
+            self.slow_at = Instant::now() + Duration::from_secs(4);
         }
-        let (name, mode, reason) = match &self.manual {
-            Some((p, _)) => (p.clone(), "manual".to_string(), "picked by you".to_string()),
-            None => (auto.profile.clone(), "auto".to_string(), auto.profile_reason.clone()),
-        };
-        let profile = self
-            .cfg
-            .profile(&name)
-            .or_else(|| self.cfg.profiles.first())
-            .cloned()
-            .unwrap_or(core::Profile { name: "Bypass".into(), file: String::new(), crossfeed: false });
+        let mut snap = self.snap();
+        let playing = self.playing.lock().ok().and_then(|p| p.clone()).unwrap_or_default();
+        snap.playing = Some(playing.to_lowercase()).filter(|p| !p.is_empty());
+        let target = core::decide(&self.cfg, &snap);
+        let ms = self.started.elapsed().as_millis() as u64;
+        let d = self.switcher.step(target, ms);
 
+        let hp = self.cfg.current().clone();
+        let profile = hp.resolve(d.profile.as_deref().unwrap_or(&hp.default_profile));
         let testing = paths::testing_active();
-        let (vol, muted, vol_dev) = win::volume_db(&self.cfg.apo_device).unwrap_or((0.0, false, String::new()));
-        let loud = if testing || muted { (0.0, 0.0) } else { core::loudness_gains(&self.cfg.loudness, vol) };
-        let personal_path = self.xs_dir().join("personal.txt");
-        let personal = (self.cfg.personal_eq && !testing && personal_path.exists()).then_some(personal_path.as_path());
-        let hesuvi_path = self.apo.join("HeSuVi").join("hesuvi.txt");
-        let hesuvi = (profile.crossfeed && !testing && hesuvi_path.exists()).then_some(hesuvi_path.as_path());
-        let presets = self.presets_dir();
-        let note = if testing { "hearing test running" } else { reason.as_str() };
-        let text = core::active_text(&ActiveParts {
-            profile: &profile,
-            presets_dir: &presets,
-            hesuvi,
+        if self.compare_until.is_some_and(|t| Instant::now() >= t) {
+            self.compare_until = None;
+        }
+        let comparing = self.compare_until.is_some() && !testing;
+        let watched = paths::window_open();
+        let vol = if self.cfg.loudness.enabled || watched { win::volume_db(&hp.device) } else { None };
+        let loud = match vol {
+            Some((v, false)) if !testing => core::loudness_gains(&self.cfg.loudness, v),
+            _ => (0.0, 0.0),
+        };
+        let personal = Some(paths::personal_file(&self.apo, &hp.name))
+            .filter(|p| self.cfg.personal_eq && !testing && p.exists())
+            .map(|p| (p.clone(), paths::mtime(&p)));
+        let hesuvi = self.apo.join("HeSuVi").join("hesuvi.txt");
+        let key = WriteKey {
+            headphone: hp.name.clone(),
+            hesuvi: profile.crossfeed && !testing && hesuvi.exists(),
+            profile: profile.clone(),
             personal,
-            loudness: loud,
-            note,
-        });
-
-        let mut write_err = String::new();
-        // Re-check the file itself so another tool (e.g. the old AutoHotkey switcher) can't leave it wrong.
-        let on_disk_ok = fs::read_to_string(self.active_path()).map(|t| t == text).unwrap_or(false);
-        if text != self.last_written || !on_disk_ok {
-            match write_in_place(&self.active_path(), &text) {
-                Ok(()) => {
-                    self.last_written = text;
-                    paths::log(&format!("active -> {} ({}) loud {:?}", profile.name, note, loud));
-                    if self.cfg.nudge_config_txt {
-                        let c = self.apo.join("config.txt");
-                        if let Ok(b) = fs::read(&c) {
-                            let _ = fs::write(&c, b);
-                        }
-                    }
-                }
-                Err(e) => {
-                    write_err = format!(
-                        "Cannot write {} ({e}). Use \"Fix permissions\" in the tray menu.",
-                        self.active_path().display()
-                    );
-                }
-            }
+            loud,
+            compare: comparing,
+        };
+        if self.written.as_ref() != Some(&key) {
+            self.apply(&key, &hesuvi);
         }
 
-        self.dolby(&auto, testing);
-        self.updates();
-
-        let warning = if !write_err.is_empty() { write_err } else { self.check_apo_config() };
-        if warning != self.warning && !warning.is_empty() {
-            paths::log(&warning);
+        self.announce(&hp.name, &profile.name, &d, &playing);
+        let want = d.target.dolby.clone().filter(|_| self.cfg.dolby_enabled && self.dolby.installed && !testing);
+        if let Some(t) = self.dolby.step(want.as_deref()) {
+            self.event(t);
         }
-        self.warning = warning;
-        self.status = Status {
+        self.updates(d.target.by == By::App);
+
+        let s = Status {
+            time: paths::now(),
+            running: true,
             version: update::current().into(),
+            headphone: hp.name.clone(),
             profile: profile.name.clone(),
-            mode,
-            reason,
-            dolby: self.dolby_applied.clone().unwrap_or_default(),
-            dolby_status: self.dolby_status.clone(),
-            volume_db: vol,
-            volume_device: vol_dev,
+            manual: d.manual,
+            reason: d.reason.clone(),
+            active_rules: d.target.active.clone(),
+            playing,
+            dolby: self.dolby.applied.clone().unwrap_or_default(),
+            volume_db: vol.map_or(0.0, |v| v.0),
             loudness_bass: loud.0,
             loudness_treble: loud.1,
-            personal_active: personal.is_some(),
+            personal_active: key.personal.is_some(),
             testing,
+            comparing,
             active_file: self.active_path().display().to_string(),
-            warning: self.warning.clone(),
+            checks: self.checks(&hp),
+            history: self.history.clone(),
             update: self.update_text.clone(),
         };
-        paths::write_status(&self.status);
+        // Nobody looking: only write when something changed, plus a sign of life now and then.
+        let same = Status { time: self.status.time, ..s.clone() } == self.status;
+        if watched || !same || self.status_at.elapsed() > Duration::from_secs(60) {
+            paths::write_status(&s);
+            self.status_at = Instant::now();
+        }
+        self.status = s;
     }
 
-    fn dolby(&mut self, auto: &Target, testing: bool) {
-        while let Ok(r) = self.dolby_rx.try_recv() {
-            let want = self.dolby_pending.take();
-            match r {
-                Ok(s) => {
-                    self.dolby_status = s;
-                    self.dolby_applied = want;
+    /// Writes active.txt if its text should change, and reads it back the way Equalizer APO will.
+    fn apply(&mut self, key: &WriteKey, hesuvi: &Path) {
+        let presets = self.presets_dir();
+        let text = core::active_text(
+            &ActiveParts {
+                headphone: &key.headphone,
+                profile: &key.profile,
+                presets_dir: &presets,
+                hesuvi: key.hesuvi.then(|| hesuvi.to_path_buf()),
+                personal: key.personal.as_ref().map(|p| p.0.clone()),
+                loudness: key.loud,
+                compare: key.compare.then_some(self.level),
+            },
+            |p| eq::load_tree(p, 2).unwrap_or_default(),
+        );
+        let path = self.active_path();
+        if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            if let Err(e) = write_in_place(&path, &text) {
+                let e = format!("Cannot write {}: {e}", path.display());
+                if self.write_error != e {
+                    paths::log(&e);
                 }
-                Err(e) => {
-                    if self.dolby_status != e {
-                        paths::log(&e);
-                    }
-                    self.dolby_status = e;
-                    self.dolby_retry_at = Instant::now() + Duration::from_secs(20);
+                self.write_error = e;
+                self.written = Some(key.clone()); // tried again by the next slow check
+                return;
+            }
+            if self.cfg.nudge_config_txt {
+                let c = self.apo.join("config.txt");
+                if let Ok(b) = fs::read(&c) {
+                    let _ = fs::write(&c, b);
                 }
             }
         }
-        if !self.cfg.dolby_enabled || testing {
+        self.write_error.clear();
+        self.written = Some(key.clone());
+        let tree = eq::load_tree(&path, 4);
+        if let (Ok(t), false) = (&tree, key.compare) {
+            self.level = t.mid_level();
+        }
+        let state = tree.map(|t| t.bands.len());
+        if let (Err(e), true) = (&state, state != self.file_state) {
+            paths::log(&format!("EQ file missing: {e}"));
+        }
+        self.file_state = state;
+    }
+
+    /// History line, and a notification when an app rule was the reason.
+    fn announce(&mut self, hp: &str, profile: &str, d: &Decision, playing: &str) {
+        let by = d.target.by;
+        let now = (hp.to_string(), profile.to_string(), d.manual, by);
+        let Some(old) = self.announced.replace(now.clone()) else {
+            self.event(format!("Started: {hp}, {profile}"));
+            return;
+        };
+        if old == now {
             return;
         }
-        if let Some(want) = &auto.dolby {
-            if self.dolby_applied.as_ref() != Some(want)
-                && self.dolby_pending.is_none()
-                && Instant::now() >= self.dolby_retry_at
-            {
-                self.request_dolby(want.clone());
-            }
+        if old.0 != now.0 {
+            self.event(format!("Headphone {hp}, {profile}"));
+            return;
         }
+        let text = if d.manual {
+            format!("You picked {profile}")
+        } else if by == By::App {
+            format!("{} is open, switched to {profile}", d.reason)
+        } else if by == By::Words && !playing.is_empty() {
+            format!("Playing {}, switched to {profile}", playing.chars().take(60).collect::<String>())
+        } else if by == By::Words {
+            format!("{}, switched to {profile}", d.reason)
+        } else {
+            format!("Back to {profile}")
+        };
+        let app = !d.manual && (by == By::App || old.3 == By::App) && old.1 != now.1;
+        if app && self.cfg.notify {
+            win::notify(&format!("{profile} EQ on"), &text);
+        }
+        self.event(text);
     }
 
-    fn request_dolby(&mut self, p: String) {
-        self.dolby_pending = Some(p.clone());
-        let _ = self.dolby_tx.send(p);
+    fn checks(&self, hp: &core::Headphone) -> Vec<Check> {
+        let ok = |name: &str, detail: String| Check { name: name.into(), detail, ..Default::default() };
+        let bad = |name: &str, level, detail: String, fix: &str, label: &str| Check {
+            name: name.into(),
+            level,
+            detail,
+            fix: fix.into(),
+            fix_label: label.into(),
+        };
+        let mut v = vec![];
+        let out = self.output(&hp.device);
+
+        v.push(if !self.apo_installed {
+            bad("Equalizer APO", Level::Bad, "Not installed. This app needs it to change the sound.".into(), "get-apo", "Get it")
+        } else if let Err(e) = &self.connected {
+            bad("Equalizer APO", Level::Bad, format!("Its config.txt cannot be read: {e}"), "fix-permissions", "Fix (admin)")
+        } else if self.connected == Ok(false) {
+            bad("Equalizer APO", Level::Bad, format!("Not set up for {} yet.", hp.name), "connect-apo", "Connect")
+        } else if self.apo_state == ApoOnDevice::No {
+            bad(
+                "Equalizer APO",
+                Level::Bad,
+                "Switched off for this output (a driver update can do that). Tick the output, then restart the PC.".into(),
+                "apo-devices",
+                "Open its device list",
+            )
+        } else if self.apo_state == ApoOnDevice::EnhancementsOff {
+            bad(
+                "Equalizer APO",
+                Level::Bad,
+                "Windows has audio enhancements switched off for this output, which blocks it.".into(),
+                "sound-settings",
+                "Open sound settings",
+            )
+        } else {
+            ok("Equalizer APO", "Connected to this output".into())
+        });
+
+        v.push(if !self.write_error.is_empty() {
+            bad("EQ file", Level::Bad, self.write_error.clone(), "fix-permissions", "Fix (admin)")
+        } else {
+            match &self.file_state {
+                Err(e) => bad("EQ file", Level::Bad, format!("Missing: {e}"), "", ""),
+                Ok(0) => ok("EQ file", "Loaded, no filters (bypass)".into()),
+                Ok(n) => ok("EQ file", format!("Loaded and checked, {n} filters")),
+            }
+        });
+
+        v.push(match out {
+            None => bad("Output", Level::Info, format!("\"{}\" is not plugged in or switched off.", hp.device), "", ""),
+            Some(o) if !o.default => bad(
+                "Output",
+                Level::Info,
+                format!("Windows is playing to {}, so you won't hear this EQ right now.", self.last_output),
+                "sound-settings",
+                "Change output",
+            ),
+            Some(o) => ok("Output", format!("Windows is playing to {}", o.name)),
+        });
+
+        if self.cfg.dolby_enabled && self.dolby.installed {
+            v.push(if !self.dolby.open {
+                bad("Dolby Access", Level::Info, "Must be open (minimised is fine) to be switched.".into(), "open-dolby", "Open it")
+            } else if !self.dolby.error.is_empty() {
+                bad("Dolby Access", Level::Info, self.dolby.error.clone(), "dolby-retry", "Try again")
+            } else {
+                match &self.dolby.applied {
+                    Some(p) => ok("Dolby Access", format!("Set to {p}")),
+                    None => ok("Dolby Access", "Ready".into()),
+                }
+            });
+        }
+        if !self.cfg_error.is_empty() {
+            v.push(bad(
+                "Settings file",
+                Level::Bad,
+                format!("config.toml has a mistake, the previous settings stay on: {}", self.cfg_error),
+                "edit-config",
+                "Open it",
+            ));
+        }
+        v
     }
 
-    fn updates(&mut self) {
+    fn updates(&mut self, busy: bool) {
         while let Ok(m) = self.upd_rx.try_recv() {
             match m {
                 UpdMsg::Found(r) => {
+                    self.update_text = format!("{} is available", r.tag);
                     if self.cfg.auto_update || self.manual_update {
-                        self.update_text = format!("Installing {}…", r.tag);
-                        paths::write_status(&Status { update: self.update_text.clone(), ..self.status.clone() });
-                        paths::log(&format!("updating to {}", r.tag));
-                        if let Err(e) = update::install(&r) {
-                            self.update_text = format!("Update failed: {e}");
-                            paths::log(&self.update_text);
-                        }
-                    } else {
-                        self.update_text = format!("{} is available", r.tag);
+                        self.ready_update = Some(r);
                     }
                 }
-                UpdMsg::None => self.update_text = format!("Up to date (v{})", update::current()),
-                UpdMsg::Err(e) => self.update_text = format!("Update check failed: {e}"),
+                UpdMsg::None => {
+                    self.manual_update = false;
+                    self.update_text = "Up to date".into();
+                }
+                UpdMsg::Err(e) => {
+                    self.manual_update = false;
+                    paths::log(&format!("update check failed: {e}"));
+                    self.update_text = format!("Update check failed: {e}");
+                }
             }
+        }
+        // Do not restart in the middle of a game or a hearing test unless asked to.
+        if self.ready_update.is_some() && (self.manual_update || (!busy && !paths::testing_active())) {
+            let r = self.ready_update.take().unwrap();
             self.manual_update = false;
+            self.update_text = format!("Installing {}", r.tag);
+            paths::write_status(&Status { update: self.update_text.clone(), ..self.status.clone() });
+            paths::log(&format!("updating to {}", r.tag));
+            if let Err(e) = update::install(&r) {
+                self.update_text = format!("Update failed: {e}");
+                paths::log(&self.update_text);
+            }
         }
         if Instant::now() >= self.next_update_check && (self.cfg.auto_update || self.manual_update) {
             self.next_update_check = Instant::now() + Duration::from_secs(6 * 3600);
@@ -394,78 +684,86 @@ impl Engine {
         }
     }
 
-    fn check_updates_now(&mut self) {
-        self.manual_update = true;
-        self.update_text = "Checking…".into();
-        self.next_update_check = Instant::now();
-    }
-
-    /// Point the Edition XS device in config.txt at active.txt (backup kept in XS\config-backup.txt).
+    /// Point this headphone's output in config.txt at active.txt. The old file is kept as a backup.
     fn connect_apo(&mut self) {
         let c = self.apo.join("config.txt");
-        let text = match fs::read_to_string(&c) {
-            Ok(t) => t,
+        let text = match fs::read(&c) {
+            Ok(t) => eq::decode(&t),
             Err(e) => return paths::log(&format!("cannot read config.txt: {e}")),
         };
+        let dev = self.cfg.current().device.clone();
+        self.outputs = win::outputs();
+        let line = self.output(&dev).map(|o| o.apo_line());
         let inc = self.active_path().display().to_string();
-        match core::connect_config_txt(&text, &self.cfg.apo_device, &inc) {
-            Some(new) => {
-                let _ = fs::write(self.xs_dir().join("config-backup.txt"), &text);
-                match write_in_place(&c, &new) {
-                    Ok(()) => paths::log("config.txt now includes active.txt for the Edition XS device"),
-                    Err(e) => {
-                        paths::log(&format!("cannot write config.txt ({e}), asking for permission"));
-                        win::fix_permissions(&self.apo);
-                    }
-                }
+        let Some(new) = core::connect_config_txt(&text, &dev, line.as_deref(), &inc) else {
+            return self.event(format!("Cannot connect: the output \"{dev}\" is not plugged in"));
+        };
+        let _ = fs::create_dir_all(self.xs_dir());
+        let _ = fs::write(self.xs_dir().join(format!("config-backup-{}.txt", paths::now())), &text);
+        let mut last = Ok(());
+        for _ in 0..20 {
+            last = write_in_place(&c, &new);
+            // 32: another program (the Configuration Editor, a virus scan) has it open for a moment.
+            if last.as_ref().err().and_then(|e| e.raw_os_error()) != Some(32) {
+                break;
             }
-            None => paths::log(&format!(
-                "no device containing '{}' in config.txt; set apo_device in config.toml",
-                self.cfg.apo_device
-            )),
+            std::thread::sleep(Duration::from_millis(100));
         }
-    }
-
-    fn pick(&mut self, profile: Option<String>) {
-        match profile {
-            None => self.manual = None,
-            Some(p) => {
-                let auto = {
-                    let snap = self.snap();
-                    core::decide(&self.cfg, &snap)
-                };
-                self.manual = Some((p, auto.profile));
+        match last {
+            Ok(()) => self.event(format!("Equalizer APO connected to {dev}")),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                paths::log(&format!("cannot write config.txt ({e}), asking for permission"));
+                win::fix_permissions(&self.apo);
             }
+            Err(e) => self.event(format!("Could not change Equalizer APO's config.txt: {e}. Close its editor and try again.")),
         }
+        self.slow_at = Instant::now();
     }
 
     fn command(&mut self, c: &str) -> bool {
+        // The window saves settings and then sends a command about them.
+        self.reload_config_if_changed();
         let (k, v) = c.split_once(':').unwrap_or((c, ""));
         match k {
-            "profile" => self.pick(Some(v.to_string())),
-            "auto" => self.pick(None),
-            "dolby" => {
-                self.dolby_retry_at = Instant::now();
-                self.request_dolby(v.to_string());
+            "profile" => {
+                self.compare_until = None;
+                self.switcher.pick(Some(v.to_string()));
             }
+            "auto" => {
+                self.compare_until = None;
+                self.switcher.pick(None);
+            }
+            "headphone" => {
+                if self.cfg.headphones.iter().any(|h| h.name == v) && self.cfg.headphone != v {
+                    self.cfg.headphone = v.to_string();
+                    self.save();
+                    self.slow_at = Instant::now();
+                }
+            }
+            "compare" => self.compare_until = (v == "on").then(|| Instant::now() + Duration::from_secs(20)),
+            "dolby" => {
+                self.dolby.fails = 0;
+                // Asked for by hand, so queue it even if the thread is busy.
+                self.dolby.busy = self.dolby.tx.send(DolbyJob::Select(v.to_string())).is_ok();
+            }
+            "dolby-retry" => {
+                self.dolby.fails = 0;
+                self.dolby.retry_at = Instant::now();
+                self.dolby.error.clear();
+            }
+            "open-dolby" => self.dolby.send(DolbyJob::Open),
             "reload" => {
                 self.cfg_mtime = None;
-                self.last_written.clear();
+                self.slow_at = Instant::now();
             }
             "fix-permissions" => win::fix_permissions(&self.apo),
             "connect-apo" => self.connect_apo(),
-            "dolby-dump" => {
-                std::thread::spawn(win::dolby_dump);
+            "apo-devices" => win::open_apo_devices(&self.apo),
+            "check-update" => {
+                self.manual_update = true;
+                self.update_text = "Checking for updates".into();
+                self.next_update_check = Instant::now();
             }
-            "loudness-ref" => {
-                if let Some((v, _, _)) = win::volume_db(&self.cfg.apo_device) {
-                    self.cfg.loudness.reference_db = (v * 2.0).round() / 2.0;
-                    paths::save_config(&self.cfg);
-                    self.cfg_mtime = paths::mtime(&paths::config_path());
-                    paths::log(&format!("loudness reference set to {:.1} dB", self.cfg.loudness.reference_db));
-                }
-            }
-            "check-update" => self.check_updates_now(),
             "quit" => return false,
             _ => paths::log(&format!("unknown command {c}")),
         }
@@ -486,7 +784,7 @@ fn write_in_place(p: &Path, text: &str) -> std::io::Result<()> {
     f.flush()
 }
 
-fn open_window() {
+pub fn open_window() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--ui").spawn();
     }
@@ -500,19 +798,19 @@ pub fn run() {
     }
     win::com_init_sta();
     paths::log(&format!("Edition XS v{} started", update::current()));
-    let restarted = std::env::args().any(|a| a == "--restarted");
-    let stale = if restarted { win::kill_other_copies() } else { 0 };
-    if stale > 0 {
-        paths::log(&format!("closed {stale} copy(ies) left from the previous version"));
-        // It was most likely the window: open it again on the new version.
+    if std::env::args().any(|a| a == "--restarted") && win::kill_other_copies() > 0 {
+        // The window was still open on the old version: open it again on the new one.
         open_window();
     }
+    win::refresh_autostart();
     let mut eng = Engine::new();
-    let (menu, items) = build_menu(&eng.cfg);
+    let (menu, mut items) = build_menu(&eng.cfg);
+    let mut look = (core::mode_color(""), false);
     let tray: TrayIcon = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("Edition XS")
-        .with_icon(icon())
+        .with_icon(icon(look.0, look.1))
         .build()
     {
         Ok(t) => t,
@@ -521,9 +819,9 @@ pub fn run() {
             return;
         }
     };
-    let first_run = !paths::app_dir().join("seen").exists();
-    if first_run {
-        let _ = fs::write(paths::app_dir().join("seen"), "1");
+    let seen = paths::app_dir().join("seen");
+    if !seen.exists() {
+        let _ = fs::write(seen, "1");
         win::set_autostart(true);
         items.startup.set_checked(true);
         open_window();
@@ -540,83 +838,78 @@ pub fn run() {
             }
         }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = ev {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
                 open_window();
             }
         }
         let mut keep = true;
+        let mut cmds = paths::take_commands();
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            let id: &MenuId = &ev.id;
+            let id = &ev.id;
             if id == items.quit.id() {
-                keep = false;
+                cmds.push("quit".into());
             } else if id == items.open.id() {
                 open_window();
             } else if id == items.auto.id() {
-                eng.pick(None);
-            } else if id == items.dolby_game.id() {
-                eng.command("dolby:Game");
-            } else if id == items.dolby_movie.id() {
-                eng.command("dolby:Movie");
-            } else if id == items.dolby_auto.id() {
-                eng.cfg.dolby_enabled = items.dolby_auto.is_checked();
-                paths::save_config(&eng.cfg);
-                eng.cfg_mtime = paths::mtime(&paths::config_path());
+                cmds.push("auto".into());
+            } else if id == items.updates.id() {
+                cmds.push("check-update".into());
             } else if id == items.startup.id() {
                 let on = items.startup.is_checked();
                 if !win::set_autostart(on) {
                     items.startup.set_checked(!on);
                 }
-            } else if id == items.connect.id() {
-                eng.command("connect-apo");
-            } else if id == items.perms.id() {
-                eng.command("fix-permissions");
-            } else if id == items.log.id() {
-                win::edit(&paths::log_path());
-            } else if id == items.updates.id() {
-                eng.check_updates_now();
-            } else if let Some((name, _)) = items.profiles.iter().find(|(_, it)| it.id() == id) {
-                let n = name.clone();
-                eng.pick(Some(n));
+            } else if let Some(m) = items.modes.iter().find(|m| m.1.id() == id) {
+                cmds.push(format!("profile:{}", m.0));
+            } else if let Some(m) = items.headphones.iter().find(|m| m.1.id() == id) {
+                cmds.push(format!("headphone:{}", m.0));
+            } else if let Some(m) = items.dolby.iter().find(|m| m.1.id() == id) {
+                cmds.push(format!("dolby:{}", m.0));
             }
             next_tick = Instant::now();
         }
-        for c in paths::take_commands() {
-            if !eng.command(&c) {
-                keep = false;
-            }
+        for c in cmds {
+            keep &= eng.command(&c);
             next_tick = Instant::now();
         }
         if !keep {
             break;
         }
         if Instant::now() >= next_tick {
-            if eng.reload_config_if_changed() {
-                eng.install_presets();
-                eng.last_written.clear();
-            }
+            eng.reload_config_if_changed();
             eng.tick();
             next_tick = Instant::now() + Duration::from_millis(eng.cfg.poll_ms.clamp(250, 10_000));
+            if items.key != menu_key(&eng.cfg) {
+                let (menu, new) = build_menu(&eng.cfg);
+                tray.set_menu(Some(Box::new(menu)));
+                items = new;
+            }
             let s = &eng.status;
-            items.auto.set_checked(s.mode == "auto");
-            for (n, it) in &items.profiles {
+            items.auto.set_checked(!s.manual);
+            for (n, it) in &items.modes {
                 it.set_checked(n.eq_ignore_ascii_case(&s.profile));
             }
-            items.dolby_auto.set_checked(eng.cfg.dolby_enabled);
-            let mut tip = format!("Edition XS: {} ({})", s.profile, s.reason);
-            if s.loudness_bass > 0.0 {
-                tip.push_str(&format!("\nLoudness +{:.1} dB bass", s.loudness_bass));
+            for (n, it) in &items.headphones {
+                it.set_checked(*n == s.headphone);
             }
-            if !s.warning.is_empty() {
-                tip.push_str("\n⚠ needs attention, open the app");
+            let trouble = s.checks.iter().find(|c| c.level == Level::Bad);
+            let now = (core::mode_color(&s.profile), trouble.is_some());
+            if now != look {
+                let _ = tray.set_icon(Some(icon(now.0, now.1)));
+                look = now;
             }
+            let tip = match trouble {
+                Some(c) => format!("Edition XS needs attention\n{}: {}", c.name, c.detail),
+                None => format!("{}: {}\n{}", s.headphone, s.profile, s.reason),
+            };
             let tip: String = tip.chars().take(120).collect();
             if tip != last_tip {
                 let _ = tray.set_tooltip(Some(&tip));
                 last_tip = tip;
             }
         }
-        std::thread::sleep(Duration::from_millis(30));
+        win::wait(150);
     }
     paths::log("quit");
-    paths::write_status(&Status { mode: "stopped".into(), ..eng.status.clone() });
+    paths::write_status(&Status { running: false, time: paths::now(), ..eng.status.clone() });
 }

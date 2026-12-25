@@ -28,7 +28,6 @@ pub struct PlayState {
 pub struct Player {
     _stream: cpal::Stream,
     pub state: Arc<Mutex<PlayState>>,
-    pub device: String,
 }
 
 fn db(x: f32) -> f32 {
@@ -144,22 +143,13 @@ fn build<T: SizedSample + FromSample<f32>>(
 }
 
 impl Player {
-    /// Plays on the output whose name contains `device` (the Edition XS DAC), else the default.
+    /// Plays on the headphone's own output, whatever the Windows default is.
     pub fn start(device: &str) -> Result<Player, String> {
-        let host = cpal::default_host();
-        let want = device.trim().to_lowercase();
-        let named = if want.is_empty() {
-            None
-        } else {
-            host.output_devices()
-                .ok()
-                .and_then(|mut it| it.find(|d| d.name().map(|n| n.to_lowercase().contains(&want)).unwrap_or(false)))
-        };
-        let dev = match named {
-            Some(d) => d,
-            None => host.default_output_device().ok_or("no playback device")?,
-        };
-        let name = dev.name().unwrap_or_else(|_| "default device".into());
+        let dev = cpal::default_host()
+            .output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().is_ok_and(|n| crate::core::device_match(&n, device)))
+            .ok_or_else(|| format!("\"{device}\" is not plugged in or switched off."))?;
         let sup = dev.default_output_config().map_err(|e| e.to_string())?;
         let fmt = sup.sample_format();
         let cfg: cpal::StreamConfig = sup.into();
@@ -184,7 +174,7 @@ impl Player {
             other => return Err(format!("unsupported sample format {other:?}")),
         };
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Player { _stream: stream, state, device: name })
+        Ok(Player { _stream: stream, state })
     }
 
     pub fn set(&self, mode: Mode, test: usize, gain_db: f32, master_db: f32) {
